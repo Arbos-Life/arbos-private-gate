@@ -1,0 +1,7 @@
+Arbos private agent
+
+connector/profiles/seccomp-omb-home.json comes from OpenMausBot, and
+server/private-box/snapshot.ts is based on its backup code,
+https://github.com/milind-soni/OpenMausBot
+Copyright 2026 Milind Soni and OpenMausBot contributors
+Licensed under the Apache License, Version 2.0.

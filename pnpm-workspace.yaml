@@ -1,0 +1,8 @@
+allowBuilds:
+  esbuild: true # postinstall validates the platform binary
+onlyBuiltDependencies:
+  - esbuild
+overrides:
+  # asn1-x509 registers its types in this copy. With another one the quote verifier finds none of them, and refuses every
+  # private box.
+  "@phala/dcap-qvl>@peculiar/asn1-schema": 2.11.1
