@@ -14,8 +14,8 @@ export const askedHeaders = (req: IncomingMessage): OutgoingHttpHeaders =>
   ({ ...passedHeaders(req.headers), ...(req.headers["transfer-encoding"] ? { "transfer-encoding": "chunked" } : {}) });
 
 /** Hands on an answer, and ends the reader's when this one breaks off. */
-export function passAnswer(from: IncomingMessage, res: ServerResponse): void {
-  try { res.writeHead(from.statusCode ?? 502, passedHeaders(from.headers)); } catch { from.destroy(); return void res.writeHead(502).end(); }
+export function passAnswer(from: IncomingMessage, res: ServerResponse, rules: OutgoingHttpHeaders = {}): void {
+  try { res.writeHead(from.statusCode ?? 502, { ...passedHeaders(from.headers), ...rules }); } catch { from.destroy(); return void res.writeHead(502).end(); }
   pipeline(from, res, () => {});
 }
 

@@ -44,7 +44,9 @@ unset ${LOGIN.join(" ")}
 
 // The agent runs as its own user with no way back to root, so it reads neither the start file nor the gate's memory. It
 // waits for that file, which the gate writes once the owner has opened the box and their files are back.
-const START = "until [ -s /run/arbos/box.env ]; do sleep 1; done; set -a; . /run/arbos/box.env; set +a; exec setpriv --reuid=arbos --regid=arbos --init-groups --no-new-privs node dist-server/server-launcher.js";
+// The door reads what the agent sends to the web, so the agent's programs have to take the door's certificate. A port
+// the owner allowed, which is not the web, still shows its own.
+const START = "until [ -s /run/arbos/box.env ]; do sleep 1; done; cat /run/arbos/door.crt >> /etc/ssl/certs/ca-certificates.crt; set -a; . /run/arbos/box.env; set +a; exec setpriv --reuid=arbos --regid=arbos --init-groups --no-new-privs node dist-server/server-launcher.js";
 
 /** A script as a compose file must hold it: Compose reads a single `$` as a variable of its own. */
 export const inCompose = (script: string) => script.replaceAll("$", () => "$$");
@@ -52,6 +54,12 @@ export const inCompose = (script: string) => script.replaceAll("$", () => "$$");
 /** Keeps every feature of the agent's server on models in a TEE (server/arbos/private-box.ts), and the engines it starts
  * from calling their makers. */
 const PRIVATE = { ARBOS_PRIVATE: "1", PI_OFFLINE: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+
+/** The agent's one way out (server/private-box/door.ts). Each program looks for its certificates under a name of its own. */
+const CERTIFICATES = "/etc/ssl/certs/ca-certificates.crt";
+const DOOR = { HTTPS_PROXY: "http://gate:7701", HTTP_PROXY: "http://gate:7701", NO_PROXY: "gate,localhost,127.0.0.1,::1", NODE_USE_ENV_PROXY: "1", NODE_EXTRA_CA_CERTS: CERTIFICATES, SSL_CERT_FILE: CERTIFICATES, CURL_CA_BUNDLE: CERTIFICATES,
+  // The door hands a file over once it has all of it, and these give up after 15 and 30 seconds without a byte.
+  PIP_DEFAULT_TIMEOUT: "600", UV_HTTP_TIMEOUT: "600" };
 
 /** Each by its digest. The gate's source is public, and so is its image. The agent's are not. */
 export interface Images { gate: string; agent: string }
@@ -62,15 +70,20 @@ const containers = ({ gate, agent }: Images, relay: string) => JSON.stringify({
   services: {
     gate: {
       image: gate, user: "root", command: ["node", "/app/main.js"], environment: { ARBOS_PRIVATE_RELAY: relay }, ports: ["8443:8443"],
-      volumes: ["/var/run/dstack.sock:/var/run/dstack.sock", "work:/work", "start:/run/arbos"], restart: "no", stop_grace_period: "5m", healthcheck: { disable: true },
+      volumes: ["/var/run/dstack.sock:/var/run/dstack.sock", "work:/work", "start:/run/arbos"], networks: ["outside", "inside"],
+      // It is on both networks, and must not carry what the agent addresses to the other one.
+      sysctls: { "net.ipv4.ip_forward": "0" }, restart: "no", stop_grace_period: "5m", healthcheck: { test: ["NONE"] },
     },
     agent: {
-      image: agent, user: "root", command: ["sh", "-c", inCompose(START)], environment: { ARBOS_RELAY_URL: "http://gate:7700", ARBOS_RELAY_INTERNAL_HOST: "gate", ...PRIVATE },
-      volumes: ["work:/work", "start:/run/arbos:ro"], restart: "unless-stopped",
+      image: agent, user: "root", command: ["sh", "-c", inCompose(START)], environment: { ARBOS_RELAY_URL: "http://gate:7700", ARBOS_RELAY_INTERNAL_HOST: "gate", ...PRIVATE, ...DOOR },
+      // Security: this is what makes the agent's own honesty beside the point. It has no route but to the gate.
+      networks: ["inside"], cap_drop: ["NET_RAW"], volumes: ["work:/work", "start:/run/arbos:ro"], restart: "unless-stopped",
       // Without both, the agent's inner sandbox stays off, and its shell can read its server's token (docs/arbos/BOX-PROVIDERS.md, section 3).
       security_opt: ["seccomp=/run/arbos-seccomp.json", "systempaths=unconfined"],
     },
   },
+  // `internal` gives no route out and no name server. With `inhibit_ipv4` the machine itself has no address on it either.
+  networks: { outside: {}, inside: { internal: true, enable_ipv6: false, driver_opts: { "com.docker.network.bridge.inhibit_ipv4": "true" } } },
   volumes: { work: {}, start: {} },
 });
 
@@ -83,13 +96,23 @@ export const MACHINE = { instance_type: "tdx.medium", vcpu: 2, memory_mb: 4_096,
 /** What a box and the builder of its gate have in common: a disk nobody can read, and nothing taken from the host. */
 export const SETTINGS = {
   manifest_version: "3", runner: "docker-compose", pre_launch_script: PREPARE, features: ["kms", "tproxy-net"], allowed_envs: [] as string[],
-  gateway_enabled: true, tproxy_enabled: true, kms_enabled: true, local_key_provider_enabled: false, no_instance_id: false,
+  gateway_enabled: true, kms_enabled: true, local_key_provider_enabled: false, no_instance_id: false,
   public_logs: false, public_sysinfo: false, public_tcbinfo: true, storage_fs: "zfs",
   // Signatures and Intel's statements expire by this clock, which would otherwise be the host's.
   secure_time: true,
   // An empty disk at every boot. Guests before 0.6.3 refuse to start with this.
   key_provider: "kms", requirements: { ephemeral_data_disk: true, platforms: ["dstack-tdx"] },
 };
+
+/** What Phala Cloud adds to a compose before it measures it. It refuses one that names these itself. The script checks a
+ * file that we do not use. When Phala changes any of this, the hashes differ and the relay starts no box: read what it adds
+ * then, and make a new release. */
+const ADDED = { tproxy_enabled: true, init_script: [readFileSync(new URL("phala-init.sh", import.meta.url), "utf8")],
+  key_provider_id: "3059301306072a8648ce3d020106082a8648ce3d03010703420004e8e325a477b0bf22800dc927a46c68638938d283fe73d1f9028eeac7028193f3470122193875f598b7addc503e534712ab437b4120776bbac32ddf8897f844ee" };
+
+/** The hash a machine proves for `compose`, whose one published port is `port`. 8090 is dstack's own, for its status page. */
+export const measuredHash = (compose: { [key: string]: Json }, port: number) => composeHash({ ...compose, ...ADDED,
+  port_policy: { ports: [port, 8090].sort((a, b) => a - b).map((port) => ({ port, pp: false })), restrict_mode: true } });
 
 export function boxCompose(images: Images, relay: string) {
   // With its registry spelled out, as Docker reads it: a first part with a dot. The name goes into a root script.
@@ -101,7 +124,7 @@ export function boxCompose(images: Images, relay: string) {
 if (import.meta.main) {
   const [gate = "", agent = "", measurements = ""] = process.argv.slice(2);
   const compose = boxCompose({ gate, agent }, RELAY), guests = JSON.parse(readFileSync(measurements, "utf8")) as unknown;
-  const release = pinnedRelease({ compose_hash: composeHash(compose), guests });
+  const release = pinnedRelease({ compose_hash: measuredHash(compose, 8443), guests });
   writeFileSync(new URL("../../server/private-box/release.json", import.meta.url), `${JSON.stringify(release, null, 2)}\n`);
   console.log(JSON.stringify({ compose_file: compose, compose_hash: release.compose_hash, instance_type: MACHINE.instance_type, os_image: MACHINE.os_image, disk_gb: MACHINE.disk_gb, usd_per_hour_micros: 150_000 }, null, 2));
 }

@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 import { boxEvidenceSchema, pinnedRelease, verifyProgram, type BoxEvidence, type QuoteVerifier } from "../../server/private-box/attest.ts";
-import { boxCompose, composeHash, inCompose, MACHINE, RELAY, SETTINGS, type Images } from "./release.ts";
+import { boxCompose, inCompose, MACHINE, measuredHash, RELAY, SETTINGS, type Images } from "./release.ts";
 
 const DOCKER = "docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
 const NODE = "node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202";
@@ -69,8 +69,8 @@ export function builderCompose(source: string, commit: string) {
 
 /** Resolves only when a genuine TDX machine built the gate's image from `commit`, and `release` is a box of these two images. */
 export async function checkBuild(claim: { source: string; commit: string; images: Images; proof: BoxEvidence; guests: unknown; release: unknown }, verify?: QuoteVerifier): Promise<void> {
-  const release = composeHash(boxCompose(claim.images, RELAY)), digest = claim.images.gate.split("@")[1]!;
-  await verifyProgram(claim.proof, imageReportData(digest), pinnedRelease({ compose_hash: composeHash(builderCompose(claim.source, claim.commit)), guests: claim.guests }), verify);
+  const release = measuredHash(boxCompose(claim.images, RELAY), 8443), digest = claim.images.gate.split("@")[1]!;
+  await verifyProgram(claim.proof, imageReportData(digest), pinnedRelease({ compose_hash: measuredHash(builderCompose(claim.source, claim.commit), 8080), guests: claim.guests }), verify);
   const pinned = pinnedRelease(claim.release), measured = pinnedRelease({ ...pinned, guests: claim.guests }).guests;
   if (pinned.compose_hash !== release) throw new Error("The release this source pins is not a box of those images.");
   // Security: a guest of the publisher's own could claim to run any program.

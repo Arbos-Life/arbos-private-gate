@@ -2,7 +2,8 @@
 //  - outward, TLS with a key that exists only in this process and is named in the box's quote: attestation, the owner's
 //    sign-in by wallet, and after it the agent's own app;
 //  - inward, the "relay" the agent was started with: its account, its models and its model calls, which leave this box
-//    sealed. Anything else the agent asks of a relay is refused, so no feature of it can send text to Arbos.
+//    sealed. Anything else the agent asks of a relay is refused. Arbos reads one thing the agent wrote, the words of a web
+//    search, and the door asks the owner before the first.
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -13,7 +14,9 @@ import type { Duplex } from "node:stream";
 import { z } from "zod";
 
 import { boxReportData, spkiHashOf } from "./attest.ts";
+import { bounded, type Door, type Found } from "./door.ts";
 import { askedHeaders, joinUpgrade, passAnswer, refuseUpgrade, SESSION_HEADER } from "./proxy.ts";
+import { TARGON } from "./rentals.ts";
 import { openStream, sealRequest, wholeAnswer, type KeyCheck } from "./sealed.ts";
 import type { Vault } from "./vault.ts";
 import { openStatement, signedBy } from "./wallet.ts";
@@ -28,6 +31,9 @@ const FIRST_MODEL = /deepseek-v[\d.]+-flash(?!.*uncensored)/i;
 
 const openSchema = z.object({ address: z.string().max(64), statement: z.string().max(1024), signature: z.string().max(200), body: z.string().max(1024) }).strict();
 const openBodySchema = z.object({ token: z.string().regex(/^pbx_[0-9a-f]{64}$/), vaultKey: z.string().regex(/^[0-9a-f]{64}$/), savedAt: z.number().int().nonnegative() }).strict();
+const doorSchema = z.object({ site: z.string().max(300), yes: z.boolean(), rents: z.boolean().optional(), signature: z.string().regex(/^0x[0-9a-f]{128}$/).optional() }).strict();
+/** How long the connector's question for new sites stays open: shorter than what cuts an idle connection. */
+const DOOR_WAIT_MS = 25_000;
 const usd = z.number().finite();
 const selfSchema = z.object({ v: z.literal(1), owner: z.string(), credits: z.object({
   balance_usd: usd, granted_usd: usd, spent_usd: usd, spent_today_usd: usd, daily_cap_usd: usd.nullable(), allow_negative: z.boolean(), machine_today_usd: usd, machine_total_usd: usd,
@@ -41,6 +47,11 @@ const CREDIT_READS = new Map([
   ["/me/credits/deposit/quote", /^\?netuid=\d{1,5}&alpha=\d{1,12}(?:\.\d{1,9})?$/],
   ["/me/credits/spend", /^\?days=30$/],
 ]);
+/** What the page's owner may ask Arbos the worth of in a day. Security: the amount is the agent's to choose, and Arbos reads it. */
+const DAY_QUOTES = 100;
+/** How many model calls the agent may make at once and in a day. Security: Arbos sees each one, so their number can speak too. */
+const MAX_CALLS = 16, DAY_CALLS = 20_000;
+const foundSchema = z.object({ results: z.array(z.object({ title: z.string(), url: z.string().url().regex(/^https?:\/\//i), snippet: z.string(), published: z.string().optional() }).strict()).max(10) }).strict();
 const refusalSchema = z.object({ error: z.object({ type: z.string().max(64), message: z.string().max(1000) }) });
 
 /** A refusal in the words and shape every Arbos client already reads. */
@@ -60,6 +71,8 @@ export interface GateOptions {
   quote: (reportData: Buffer) => Promise<{ quote: string; event_log: string }>;
   vault: Vault;
   keys: KeyCheck;
+  /** The agent's way to the web, which the owner answers for. */
+  door: Door;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -101,10 +114,29 @@ export function createGate(options: GateOptions) {
   const boxToken = `abx_${randomBytes(32).toString("hex")}`, proxyToken = `apx_${randomBytes(8).toString("hex")}.${randomBytes(32).toString("hex")}`;
   let owner: string | null = null, state: GateState = "locked", failure = "", relayToken = "", vaultKey = "";
   const sessions: string[] = [];
+  let used = { day: 0, quotes: 0, calls: 0 }, calling = 0;
+  /** Counts one more today, and says whether that is still within the most there may be. */
+  const within = (what: "quotes" | "calls", most: number) => {
+    const day = Math.floor(now() / 86_400_000);
+    if (used.day !== day) used = { day, quotes: 0, calls: 0 };
+    return ++used[what] <= most;
+  };
+  const kept = new Map<string, { at: number; answer: Promise<unknown> }>();
 
   // Nothing is kept for a challenge until its signature is good, so a stranger who asks for many cannot use them up.
   const challengeKey = randomBytes(32), spent = new Map<string, number>();
   const nonceFor = (expires: number, random = randomBytes(16).toString("hex")) => random + createHmac("sha256", challengeKey).update(`${random}:${expires}`).digest("hex").slice(0, 32);
+
+  /** What Arbos says of the owner's account, asked once a minute at most. Security: it would otherwise see the order and pace
+   * of the agent's questions, and an agent could speak by those. A failure is kept as long, or Arbos could turn this off by one. */
+  const askAccount = <T>(path: string, schema: z.ZodType<T>): Promise<T> => {
+    const last = kept.get(path);
+    if (last && now() - last.at < 60_000) return last.answer as Promise<T>;
+    const answer = askRelay(path, schema);
+    kept.set(path, { at: now(), answer });
+    answer.catch(() => {});
+    return answer;
+  };
 
   let quoting: Promise<unknown> = Promise.resolve(), waiting = 0;
   /** One quote at a time, in turn: a stranger who asks for many slows the owner down and does not shut them out. */
@@ -194,17 +226,30 @@ export function createGate(options: GateOptions) {
     const route = `${req.method} ${req.url?.split("?")[0]}`, token = bearer(req);
     const agent = same(token, boxToken), engine = agent || same(token, proxyToken);
     if (!engine || !owner) throw new Refusal(401, "unauthorized", "Unauthorized.");
-    if (route === "POST /proxy/v1/chat/completions") return complete(req, res);
+    if (route === "POST /proxy/v1/chat/completions") {
+      if (calling >= MAX_CALLS) throw new Refusal(429, "busy", "This box is making as many model calls as it can at once. Try again in a moment.");
+      if (!within("calls", DAY_CALLS)) throw new Refusal(429, "busy", "This box made its share of model calls today. Try again tomorrow.");
+      calling++;
+      return complete(req, res).finally(() => { calling--; });
+    }
     if (route === "GET /proxy/v1/models") return answer(res, 200, { object: "list", data: (await readModels()).map(({ id }) => ({ id, name: id.split("/").at(-1) })) });
     if (agent && route === "GET /box/proxy-token") return answer(res, 200, { v: 1, proxy_token: proxyToken });
+    if (agent && route === "GET /box/rent") {
+      const asked = new URL(req.url!, "http://gate").searchParams, { status, body } = await options.door.ask(asked.get("site") ?? "", Number(asked.get("at") ?? NaN));
+      return answer(res, status, body);
+    }
     if (agent && route === "GET /me") {
-      const { credits } = await askRelay("/private/self", selfSchema);
+      const { credits } = await askAccount("/private/self", selfSchema);
       return answer(res, 200, { user: { id: owner, name: `${owner.slice(0, 6)}…${owner.slice(-4)}` }, credits, device: null, limits: null, features: null, machine: null, privacy: null });
     }
     const { pathname, search } = new URL(req.url ?? "/", "http://gate"), query = agent && req.method === "GET" ? CREDIT_READS.get(pathname) : undefined;
     if (query) {
       if (!query.test(search)) throw new Refusal(400, "bad_request", "This is not a question this box asks Arbos.");
-      return answer(res, 200, await askRelay(pathname.replace("/me/credits", "/private") + search, z.unknown()));
+      if (pathname.endsWith("/quote")) {
+        if (!within("quotes", DAY_QUOTES)) throw new Refusal(429, "busy", "This box asked for the worth of enough amounts today. Try again tomorrow.");
+      }
+      const path = pathname.replace("/me/credits", "/private") + search;
+      return answer(res, 200, await (pathname.endsWith("/quote") ? askRelay : askAccount)(path, z.unknown()));
     }
     req.resume();
     throw new Refusal(404, "not_in_private_box", "This is not available in a private box.");
@@ -221,6 +266,19 @@ export function createGate(options: GateOptions) {
     const response = await fetch(`${options.agent}/api/auth/arbos`, { method: "POST", headers: { authorization: `Bearer ${boxToken}` }, signal: AbortSignal.timeout(10_000) });
     return z.object({ token: z.string() }).parse(await response.json()).token;
   })().catch(() => { agentSession = null; throw new Refusal(503, "starting", "The agent is starting. Try again in a moment."); });
+
+  /** The owner is turning the box off, and nothing would stop a machine that has no end of its own after that. */
+  const endRentals = async () => {
+    const asked = async () => {
+      const { status } = await fetch(`${options.agent}/api/arbos/compute/person/end`, { method: "POST", headers: { authorization: `Bearer ${await signInToAgent()}`, "content-type": "application/json" }, body: "{}", signal: AbortSignal.timeout(240_000) });
+      if (status === 401) agentSession = null;
+      return status;
+    };
+    const status = await asked().then((first) => first === 401 ? asked() : first).catch(() => 0);
+    if (status === 409) throw new Refusal(409, "rental_open", "Your agent could not check for and stop a machine it rented at Targon. One that still runs goes on costing.");
+    // An agent that does not answer is saved all the same, unless it was let in where it could have left a machine.
+    if (status !== 200 && options.door.owner.state().sites.includes(TARGON)) throw new Refusal(409, "rental_open", "Your agent did not answer, so a machine it rented at Targon may still be running.");
+  };
 
   const start = async (savedAt: number) => {
     state = "starting";
@@ -275,6 +333,8 @@ export function createGate(options: GateOptions) {
   };
 
   const outward = async (req: IncomingMessage, res: ServerResponse) => {
+    // Any other form is an address of its own, which the agent's server could read in another way than this does.
+    if (!req.url?.startsWith("/")) throw new Refusal(400, "invalid_request", "Bad request.");
     const url = new URL(req.url ?? "/", "https://box"), route = `${req.method} ${url.pathname}`;
     if (route === "GET /.private/attestation") {
       const nonce = url.searchParams.get("nonce") ?? "";
@@ -293,7 +353,23 @@ export function createGate(options: GateOptions) {
       throw new Refusal(401, "unauthorized", "Unauthorized.");
     }
     if (route === "GET /.private/status") return answer(res, 200, { v: 1, state, ...(state === "failed" ? { error: failure } : {}), saved_at: vault.savedAt() });
-    if (route === "POST /.private/save") { req.resume(); await vault.save(); return answer(res, 200, { v: 1, saved_at: vault.savedAt() }); }
+    if (route === "POST /.private/save") {
+      req.resume();
+      if (state === "open") await endRentals();
+      await vault.save();
+      return answer(res, 200, { v: 1, saved_at: vault.savedAt() });
+    }
+    // Security: only the connector reaches these. It answers every /.private/ path of the owner's page itself, so the
+    // agent's own page cannot say yes for its owner.
+    if (route === "GET /.private/door") {
+      const { owner: side } = options.door;
+      if (url.searchParams.has("wait") && !side.state().asked.length && !side.state().rents.length) await Promise.race([side.changed(), new Promise((done) => setTimeout(done, DOOR_WAIT_MS).unref())]);
+      return answer(res, 200, { v: 1, ...side.state(), totals: url.searchParams.has("wait") ? [] : side.totals(), left: url.searchParams.has("wait") ? [] : side.left() });
+    }
+    if (route === "POST /.private/door") {
+      const { site, yes, rents, signature } = parse(doorSchema, await readBody(req, 4 * 1024));
+      return answer(res, 200, { v: 1, known: options.door.owner.answer(site, yes, rents, signature) });
+    }
     if (url.pathname.startsWith("/.private/")) throw new Refusal(404, "not_found", "Not found.");
     if (state !== "open") throw new Refusal(503, "starting", "The agent is starting. Try again in a moment.");
     const session = await signInToAgent();
@@ -326,5 +402,10 @@ export function createGate(options: GateOptions) {
   };
   const outer = createTlsServer({ key: tls.key, cert: tls.cert, minVersion: "TLSv1.3" }, guarded(outward));
   outer.on("upgrade", (req, socket, head) => { upgrade(req, socket, head).catch(() => socket.destroy()); });
-  return { outer, inner: createServer(guarded(inward)), spkiHash: tls.spkiHash, state: () => state };
+  const inner = createServer(guarded(inward));
+  inner.maxConnections = 200;
+  bounded(inner);
+  return { outer, inner, spkiHash: tls.spkiHash, state: () => state,
+    /** For the door, which asks the owner first. */
+    find: async (query: string): Promise<Found[]> => (await askRelay("/private/search", foundSchema, { query })).results.map(({ snippet, ...one }) => ({ ...one, text: snippet })) };
 }

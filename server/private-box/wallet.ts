@@ -1,5 +1,5 @@
-// A Bittensor wallet key as the private agent's only credential: its address, its signature, and the key of its
-// snapshots.
+// A Bittensor wallet key as the private agent's only credential: its address, its signature, the key of its snapshots
+// and the one of its chats.
 import { createHash, hkdfSync } from "node:crypto";
 import { blake2b } from "@noble/hashes/blake2.js";
 import { getPublicKey, secretFromSeed, sign, verify } from "@scure/sr25519";
@@ -29,15 +29,18 @@ export function publicKeyOf(address: string): Buffer | null {
   return addressOf(publicKey) === address ? publicKey : null;
 }
 
-export interface Wallet { address: string; sign(text: string): string; vaultKey: string }
+export interface Wallet { address: string; sign(text: string): string; vaultKey: string; chatKey: string }
 
 export function walletFromSeed(seed: Uint8Array): Wallet {
   const secret = secretFromSeed(seed), address = addressOf(getPublicKey(secret));
+  // From the seed and not from a signature: sr25519 signatures are random.
+  const derived = (salt: string) => Buffer.from(hkdfSync("sha256", seed, salt, address, 32)).toString("hex");
   return {
     address,
     sign: (text) => `0x${Buffer.from(sign(secret, Buffer.from(text))).toString("hex")}`,
-    // From the seed and not from a signature: sr25519 signatures are random.
-    vaultKey: Buffer.from(hkdfSync("sha256", seed, "arbos/private-vault/v1", address, 32)).toString("hex"),
+    vaultKey: derived("arbos/private-vault/v1"),
+    // The box is given the vault's key and never this one.
+    chatKey: derived("arbos/private-chats/v1"),
   };
 }
 

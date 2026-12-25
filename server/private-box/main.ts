@@ -4,6 +4,7 @@ import { request } from "node:http";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
+import { createDoor } from "./door.ts";
 import { createGate } from "./gate.ts";
 import { createKeyCheck } from "./sealed.ts";
 import { createVault } from "./vault.ts";
@@ -30,13 +31,20 @@ const quote = (reportData: Buffer) => new Promise<{ quote: string; event_log: st
 writeFileSync("/run/arbos/started", "", { flag: "wx" });
 
 const vault = createVault({ relay, home: "/work", data: "/work/.arbos-agents", snapshot: fileURLToPath(new URL("snapshot.js", import.meta.url)) });
-const gate = createGate({ relay, agent: "http://agent:8799", agentEnvFile: "/run/arbos/box.env", quote, vault, keys: createKeyCheck() });
+const door = createDoor({ never: ["arbos.life", new URL(relay).hostname], find: (words) => gate.find(words) });
+writeFileSync("/run/arbos/door.crt", door.ca);
+const gate = createGate({ relay, agent: "http://agent:8799", agentEnvFile: "/run/arbos/box.env", quote, vault, keys: createKeyCheck(), door });
 gate.inner.listen(7700);
+door.server.listen(7701);
 gate.outer.listen(8443, () => console.log("gate: waiting for the owner"));
+let leaving = false;
 const leave = (code: number) => {
+  if (leaving) return;
+  leaving = true;
   gate.outer.close();
   vault.close().catch((error: Error) => console.error(`gate: the last save failed: ${error.message}`)).finally(() => process.exit(code));
 };
 process.once("SIGTERM", () => leave(0));
 // The gate does not start twice in one boot, so what the agent did since the last save would be lost with it.
-process.once("uncaughtException", (error) => { console.error(`gate: stopped: ${error.message}`); leave(1); });
+// A second one, during that save, must not end it.
+process.on("uncaughtException", (error) => { console.error(`gate: stopped: ${error.message}`); leave(1); });
