@@ -31,7 +31,7 @@ const quote = (reportData: Buffer) => new Promise<{ quote: string; event_log: st
 writeFileSync("/run/arbos/started", "", { flag: "wx" });
 
 const vault = createVault({ relay, home: "/work", data: "/work/.arbos-agents", snapshot: fileURLToPath(new URL("snapshot.js", import.meta.url)) });
-const door = createDoor({ never: ["arbos.life", new URL(relay).hostname], find: (words) => gate.find(words) });
+const door = createDoor({ never: ["arbos.life", new URL(relay).hostname], find: (words) => gate.find(words), gate: () => gate.inner });
 writeFileSync("/run/arbos/door.crt", door.ca);
 const gate = createGate({ relay, agent: "http://agent:8799", agentEnvFile: "/run/arbos/box.env", quote, vault, keys: createKeyCheck(), door });
 gate.inner.listen(7700);

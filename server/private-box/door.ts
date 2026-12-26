@@ -17,7 +17,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { lookup as systemLookup, type LookupAddress } from "node:dns";
-import { Agent as HttpAgent, createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
+import { Agent as HttpAgent, createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import { Agent as HttpsAgent, createServer as createTlsServer, request as httpsRequest } from "node:https";
 import { BlockList, connect, isIP, type LookupFunction } from "node:net";
 import { tmpdir } from "node:os";
@@ -137,6 +137,8 @@ export interface DoorOptions {
   never: string[];
   /** Searches the web for these words. */
   find: (words: string) => Promise<Found[]>;
+  /** What the gate serves the agent with. */
+  gate?: () => Server;
   now?: () => number;
   resolve?: Resolve;
   /** For tests, whose sites are on this computer: which addresses count as outside, where a port is, and who signs. */
@@ -149,6 +151,11 @@ export interface Left { at: number; how: "read" | "sent" | "refused"; what: stri
 
 /** Ends a connection after its share of requests: Node answers what comes after the last one too, and keeps each answer in line. */
 export const bounded = (server: ReturnType<typeof createServer>) => { server.maxRequestsPerSocket = MAX_IN_ONE; server.on("dropRequest", (_req, socket) => socket.destroy()); };
+
+/** The gate's own address (deploy/arbos-private/release.ts). An engine in the agent's sandbox has the door as its only way
+ * out, so its model calls come through here, as a tunnel or as a request. Nothing leaves the box by it, and the gate asks
+ * for the box's token. */
+const GATE = "gate:7700";
 
 export function createDoor(options: DoorOptions) {
   const now = options.now ?? Date.now, resolve = options.resolve ?? resolveName, reachable = options.reachable ?? isPublic, portOf = options.portOf ?? ((port: number) => port);
@@ -421,6 +428,7 @@ export function createDoor(options: DoorOptions) {
       if (req.method === "GET" && url.pathname === "/ask") { const { status, body } = await ask(url.searchParams.get("site") ?? ""); return say(res, status, body); }
       return say(res, 404, { error: "not_found" });
     }
+    if (options.gate && url.host === GATE) { req.url = url.pathname + url.search; return void options.gate().emit("request", req, res); }
     const host = hostOf(url.hostname);
     if (!(NAME.test(host) || isIP(host)) || forbidden(host)) { req.resume(); return closed(res, host, askWords(host)); }
     req.url = url.pathname + url.search;
@@ -430,16 +438,20 @@ export function createDoor(options: DoorOptions) {
   bounded(server);
   server.on("connect", (req, socket: Duplex, head: Buffer) => {
     socket.on("error", () => socket.destroy());
+    const handTo = (site: Server) => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) socket.unshift(head);
+      site.emit("connection", socket);
+    };
+    if (options.gate && req.url === GATE) return handTo(options.gate());
     const refuse = (status: string) => { socket.end(`HTTP/1.1 ${status}\r\nX-Arbos-Door: closed\r\nConnection: close\r\n\r\n`); };
     const [, name = "", digits = ""] = /^(\[[0-9a-fA-F:.]+\]|[^:]+):(\d{1,5})$/.exec(req.url ?? "") ?? [], host = hostOf(name.replace(/\.$/, "")), port = Number(digits);
     if (!(NAME.test(host) || isIP(host)) || port < 1 || port > 65_535) return refuse("400 Bad Request");
     if (forbidden(host)) { note("refused", `${host}:${port}`); return refuse("403 Forbidden"); }
     if (port === 443 || port === 80) {
-      let site: ReturnType<typeof createServer>;
+      let site: Server;
       try { site = siteServer(host, port); } catch { return refuse("502 Bad Gateway"); }
-      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length) socket.unshift(head);
-      return void site.emit("connection", socket);
+      return handTo(site);
     }
     // Anything but the web, such as SSH, cannot be read here. It goes to the one address and port the owner said yes to.
     if (!mayUse(host, port)) { note("refused", `${host}:${port}`); return refuse("403 Forbidden"); }

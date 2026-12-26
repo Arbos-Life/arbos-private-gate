@@ -6,7 +6,7 @@ import { createHash, randomBytes, timingSafeEqual, type X509Certificate } from "
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { Agent, request } from "node:https";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -136,7 +136,9 @@ export async function attest(url: string, release: BoxRelease, verify: QuoteVeri
     if (cert.validFromDate.getTime() > Date.now()) throw new Error("This computer's clock is behind. Set it to the right time and try again.");
     // The box's own certificate is now the only authority: a connection to any other key fails before a byte is sent.
     // Said in full, because NODE_TLS_REJECT_UNAUTHORIZED=0 in the owner's shell would otherwise switch this off.
-    return { spkiHash, nonce, evidence, agent: new Agent({ rejectUnauthorized: true, ca: cert.toString(), checkServerIdentity: () => undefined, keepAlive: true, minVersion: "TLSv1.3" }) };
+    // The TEE host's gateway finds the box by the name TLS asks for. Node would take that from the page's Host header.
+    const { hostname } = new URL(url), servername = isIP(hostname) ? "" : hostname;
+    return { spkiHash, nonce, evidence, agent: new Agent({ servername, rejectUnauthorized: true, ca: cert.toString(), checkServerIdentity: () => undefined, keepAlive: true, minVersion: "TLSv1.3" }) };
   } finally { first.destroy(); }
 }
 

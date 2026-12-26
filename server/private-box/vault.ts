@@ -7,6 +7,9 @@ import { join } from "node:path";
 /** The databases at the top of the agent's data folder that its server keeps open, and the folder their copies go in. */
 export const DATABASES = ["messages.db", "runtime.db", "bursts.db"];
 export const STAGE = "backup-stage";
+/** What says that the agent's server is running, and on which machine. Put back on the next one, it would keep the server
+ * there from starting, as if two ran on the same files. */
+const RUNNING = ["openmausbot-server.lease", ".openmausbot-server-child"];
 
 export interface Vault {
   /** Puts back the newest snapshot, or makes the store when there is none, then saves on a timer. Refuses when the newest
@@ -83,7 +86,7 @@ export function createVault(options: VaultOptions): Vault {
     // of them may not open. A database that could not be staged goes as it is, rather than not at all.
     const staged = existsSync(data) ? (await run(process.execPath, [options.snapshot, data])).out.split("\n").filter((name) => DATABASES.includes(name)) : [];
     const live = staged.flatMap((name) => [name, `${name}-wal`, `${name}-shm`].flatMap((file) => ["--exclude", join(data, file)]));
-    const out = await must("The box could not save its files.", restic("backup", home, "--json", "--host", "box", "--skip-if-unchanged", "--exclude", join(home, ".cache"), "--exclude", join(home, ".npm"), ...live), SAVED_IN_PART);
+    const out = await must("The box could not save its files.", restic("backup", home, "--json", "--host", "box", "--skip-if-unchanged", "--exclude", join(home, ".cache"), "--exclude", join(home, ".npm"), ...RUNNING.flatMap((name) => ["--exclude", join(data, name)]), ...live), SAVED_IN_PART);
     // restic names the snapshot it made, or none when nothing changed since the last. A store that does not show that one
     // has lost it, or holds it back, and a later save that changes nothing does not make up for it.
     unshown = /"snapshot_id":"([0-9a-f]{8,64})"/.exec(out)?.[1] ?? unshown;
