@@ -185,7 +185,8 @@ async function answerDoor(link: () => BoxLink | undefined, wallet: Wallet, asks:
         await say({ site, yes, rents: true, ...(statement ? { signature: wallet.sign(statement) } : {}) });
       }
       for (const site of asked) {
-        const yes = SITE.test(site) ? await asks(site, false) : null;
+        // The search question names no site. A name that is neither is refused: left open, it would be asked about without end.
+        const yes = SITE.test(site) || site === SEARCH ? await asks(site, false) : false;
         if (yes !== null) await say({ site, yes });
       }
     } catch { await pause(3_000); }

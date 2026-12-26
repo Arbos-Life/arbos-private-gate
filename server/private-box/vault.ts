@@ -67,7 +67,8 @@ export function createVault(options: VaultOptions): Vault {
     child.once("error", reject);
     child.once("close", (code) => { if (code) log(`vault: ${args[0]} ended with ${code}: ${err.trim().split("\n").at(-1) ?? ""}`); resolve({ code, out }); });
   });
-  const restic = (...args: string[]) => run(options.restic ?? "restic", [...args, "--no-cache", "--retry-lock", "2m"], {
+  // Its cache, sealed as the store is, stays in the gate. Without one it asks Arbos for every folder's list on its own.
+  const restic = (...args: string[]) => run(options.restic ?? "restic", [...args, "--retry-lock", "2m"], {
     RESTIC_REPOSITORY: `rest:${options.relay}/private/vault/`, RESTIC_PASSWORD: key, RESTIC_REST_USERNAME: "box", RESTIC_REST_PASSWORD: token,
   });
   const must = async (what: string, result: Promise<{ code: number | null; out: string }>, also?: number) => {
