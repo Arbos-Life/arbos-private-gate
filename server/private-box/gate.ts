@@ -17,9 +17,9 @@ import { boxReportData, spkiHashOf } from "./attest.ts";
 import { bounded, type Door, type Found } from "./door.ts";
 import { askedHeaders, joinUpgrade, passAnswer, refuseUpgrade, SESSION_HEADER } from "./proxy.ts";
 import { TARGON } from "./rentals.ts";
-import { openStream, sealRequest, wholeAnswer, type KeyCheck } from "./sealed.ts";
-import type { Vault } from "./vault.ts";
-import { openStatement, signedBy } from "./wallet.ts";
+import { openStream, sealRequest, SHOWN_MODELS, wholeAnswer, type KeyCheck, type KeyProof } from "./sealed.ts";
+import { ROLLED_BACK, type Vault } from "./vault.ts";
+import { openStatement, signedBy, SPACES, type Space } from "./wallet.ts";
 
 const CHALLENGE_S = 60, MAX_SESSIONS = 8, MAX_WAITING_QUOTES = 200;
 const MAX_MODEL_REQUEST = 6 * 1024 * 1024, MODELS_MS = 5 * 60_000, TRIES = 3;
@@ -30,7 +30,8 @@ const PROVIDER = "chutes/";
 const FIRST_MODEL = /deepseek-v[\d.]+-flash(?!.*uncensored)/i;
 
 const openSchema = z.object({ address: z.string().max(64), statement: z.string().max(1024), signature: z.string().max(200), body: z.string().max(1024) }).strict();
-const openBodySchema = z.object({ token: z.string().regex(/^pbx_[0-9a-f]{64}$/), vaultKey: z.string().regex(/^[0-9a-f]{64}$/), savedAt: z.number().int().nonnegative() }).strict();
+const confirmSchema = z.object({ saved_at: z.number().int().positive() }).strict();
+const openBodySchema = z.object({ token: z.string().regex(/^pbx_[0-9a-f]{64}$/), space: z.enum(SPACES), vaultKey: z.string().regex(/^[0-9a-f]{64}$/), savedAt: z.number().int().nonnegative() }).strict();
 const doorSchema = z.object({ site: z.string().max(300), yes: z.boolean(), rents: z.boolean().optional(), signature: z.string().regex(/^0x[0-9a-f]{128}$/).optional() }).strict();
 /** How long the connector's question for new sites stays open: shorter than what cuts an idle connection. */
 const DOOR_WAIT_MS = 25_000;
@@ -70,13 +71,13 @@ export interface GateOptions {
   /** Asks the TDX module for a quote over 64 bytes. */
   quote: (reportData: Buffer) => Promise<{ quote: string; event_log: string }>;
   vault: Vault;
-  keys: KeyCheck;
+  keys: Omit<KeyCheck, "check">;
   /** The agent's way to the web, which the owner answers for. */
   door: Door;
   now?: () => number;
   log?: (line: string) => void;
 }
-export type GateState = "locked" | "starting" | "open" | "failed";
+export type GateState = "locked" | "starting" | "asking" | "open" | "failed";
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const same = (a: string, b: string) => timingSafeEqual(Buffer.from(sha256(a)), Buffer.from(sha256(b)));
@@ -112,6 +113,8 @@ export function createGate(options: GateOptions) {
   const tls = makeTls();
   // What the agent's server holds: good at this gate only, and unknown outside this box.
   const boxToken = `abx_${randomBytes(32).toString("hex")}`, proxyToken = `apx_${randomBytes(8).toString("hex")}.${randomBytes(32).toString("hex")}`;
+  /** Which of the owner's spaces this box is, from when they first open it until it restarts. */
+  let space: Space | null = null;
   let owner: string | null = null, state: GateState = "locked", failure = "", relayToken = "", vaultKey = "";
   const sessions: string[] = [];
   let used = { day: 0, quotes: 0, calls: 0 }, calling = 0;
@@ -122,6 +125,8 @@ export function createGate(options: GateOptions) {
     return ++used[what] <= most;
   };
   const kept = new Map<string, { at: number; answer: Promise<unknown> }>();
+  /** What proved the machine that each of the models last used ran on, for the owner to check again. */
+  const proved = new Map<string, { model: string; at: number; proof: KeyProof }>();
 
   // Nothing is kept for a challenge until its signature is good, so a stranger who asks for many cannot use them up.
   const challengeKey = randomBytes(32), spent = new Map<string, number>();
@@ -195,12 +200,15 @@ export function createGate(options: GateOptions) {
         if (!instances.length) throw new Refusal(503, "provider_unavailable", "No machine that can prove what it runs serves this model right now. Choose another model.");
         const lease = await askRelay("/private/e2e/lease", leaseSchema, { chute_id: model.chuteId, instances: instances.slice(0, MAX_INSTANCES) });
         // Security: nothing is encrypted to a key before its machine has proved itself.
-        await keys.accept(model.chuteId, lease.instance_id, lease.e2e_pubkey);
+        const proof = await keys.accept(model.chuteId, lease.instance_id, lease.e2e_pubkey);
         const sealed = sealRequest(lease.e2e_pubkey, { ...body, model: model.id.slice(PROVIDER.length), stream: true, stream_options: { include_usage: true } });
         const response = await callRelay("/private/e2e/invoke", { method: "POST", signal: gone.signal, body: new Uint8Array(sealed.body),
           headers: { "content-type": "application/octet-stream", "x-chute-id": model.chuteId, "x-instance-id": lease.instance_id, "x-e2e-nonce": lease.nonce } });
         events = openStream(response.body!, sealed.answerKey);
         first = await events.next();
+        proved.delete(model.id);
+        proved.set(model.id, { model: model.id.slice(PROVIDER.length), at: now(), proof });
+        if (proved.size > SHOWN_MODELS) proved.delete(proved.keys().next().value!);
       } catch (error) {
         // The first two are about this one instance: the next lease may be for another.
         const refused = error instanceof Refusal && error.status < 500 && error.type !== "lease_spent" && error.type !== "provider_busy";
@@ -246,6 +254,7 @@ export function createGate(options: GateOptions) {
     if (query) {
       if (!query.test(search)) throw new Refusal(400, "bad_request", "This is not a question this box asks Arbos.");
       if (pathname.endsWith("/quote")) {
+        if (space !== "open") throw new Refusal(403, "sealed", "Your sealed space asks Arbos nothing that your agent could choose. Look this up in your open space, or send TAO.");
         if (!within("quotes", DAY_QUOTES)) throw new Refusal(429, "busy", "This box asked for the worth of enough amounts today. Try again tomorrow.");
       }
       const path = pathname.replace("/me/credits", "/private") + search;
@@ -280,17 +289,24 @@ export function createGate(options: GateOptions) {
     if (status !== 200 && options.door.owner.state().sites.includes(TARGON)) throw new Refusal(409, "rental_open", "Your agent did not answer, so a machine it rented at Targon may still be running.");
   };
 
-  const start = async (savedAt: number) => {
+  /** Set while the box waits for its owner to say that its newest saved files are the ones they left. */
+  let question: { at: number; settle: (error?: Error) => void } | null = null;
+  const asks = (at: number) => new Promise<void>((resolve, reject) => {
+    state = "asking";
+    question = { at, settle(error) { question = null; state = "starting"; if (error) reject(error); else resolve(); } };
+  });
+
+  const start = async (space: Space, savedAt: number) => {
     state = "starting";
     try {
       const self = await askRelay("/private/self", selfSchema);
       if (self.owner !== owner) throw new Error("Arbos opened this box for another wallet.");
       const listed = readModels().catch(() => {});
-      await vault.open(relayToken, vaultKey, savedAt);
+      await vault.open(space, relayToken, vaultKey, savedAt, asks);
       // The agent's server asks for the models as it starts, and does not wait long.
       await listed;
       mkdirSync(dirname(options.agentEnvFile), { recursive: true });
-      writeFileSync(`${options.agentEnvFile}.new`, `ARBOS_BOX_TOKEN=${boxToken}\nARBOS_USER_ID=${owner}\n`, { mode: 0o600 });
+      writeFileSync(`${options.agentEnvFile}.new`, `ARBOS_BOX_TOKEN=${boxToken}\nARBOS_USER_ID=${owner}\nARBOS_PRIVATE_SPACE=${space}\n`, { mode: 0o600 });
       renameSync(`${options.agentEnvFile}.new`, options.agentEnvFile);
       for (let waited = 0; !await healthy(); waited++) {
         if (waited >= 180) throw new Error("The agent did not start.");
@@ -314,12 +330,20 @@ export function createGate(options: GateOptions) {
     for (const [old, until] of spent) if (until * 1000 <= now()) spent.delete(old);
     spent.set(nonce, expires);
     const secrets = parse(openBodySchema, body);
+    // Security: also after a start that failed. The files of one space may be here already, and the door stays as it is.
+    if (space && secrets.space !== space) throw new Refusal(409, "other_space", "This box is on for your other space. Turn it off first.");
     if (vaultKey && secrets.vaultKey !== vaultKey && state !== "failed") throw new Refusal(409, "vault_key", "This box was opened with another storage key.");
     owner = address;
+    space = secrets.space;
+    if (space === "open") options.door.open();
     relayToken = secrets.token;
     vaultKey = secrets.vaultKey;
-    if (state === "locked" || state === "failed") void start(secrets.savedAt);
+    if (state === "locked" || state === "failed") void start(space, secrets.savedAt);
     else vault.retoken(relayToken);
+    // Another of the owner's computers, which saw this space saved before, answers for them.
+    if (question && secrets.savedAt) question.settle(question.at < secrets.savedAt ? new Error(ROLLED_BACK) : undefined);
+    // It runs already, from files older than this computer saw. What it saved since looks newer.
+    else if (!vault.follows(secrets.savedAt)) throw new Refusal(409, "older_files", "The box runs on files older than this computer saw saved.");
     const session = randomBytes(32).toString("hex");
     sessions.push(sha256(session));
     if (sessions.length > MAX_SESSIONS) sessions.shift();
@@ -344,7 +368,7 @@ export function createGate(options: GateOptions) {
     if (route === "POST /.private/challenge") {
       req.resume();
       const expires = Math.floor(now() / 1000) + CHALLENGE_S;
-      return answer(res, 200, { nonce: nonceFor(expires), expires });
+      return answer(res, 200, { nonce: nonceFor(expires), expires, space });
     }
     if (route === "POST /.private/open") return open(req, res);
     if (!signedIn(req)) {
@@ -352,13 +376,20 @@ export function createGate(options: GateOptions) {
       res.setHeader(SESSION_HEADER, "unknown");
       throw new Refusal(401, "unauthorized", "Unauthorized.");
     }
-    if (route === "GET /.private/status") return answer(res, 200, { v: 1, state, ...(state === "failed" ? { error: failure } : {}), saved_at: vault.savedAt() });
+    if (route === "GET /.private/status") return answer(res, 200, { v: 1, state, ...(state === "failed" ? { error: failure } : {}), saved_at: question?.at ?? vault.savedAt() });
+    if (route === "POST /.private/confirm") {
+      const { saved_at } = parse(confirmSchema, await readBody(req, 1024));
+      if (question?.at !== saved_at) throw new Refusal(409, "not_asked", "The box is not waiting for that answer.");
+      question.settle();
+      return answer(res, 200, { v: 1 });
+    }
     if (route === "POST /.private/save") {
       req.resume();
       if (state === "open") await endRentals();
       await vault.save();
       return answer(res, 200, { v: 1, saved_at: vault.savedAt() });
     }
+    if (route === "GET /.private/models") return answer(res, 200, { v: 1, models: [...proved.values()].reverse() });
     // Security: only the connector reaches these. It answers every /.private/ path of the owner's page itself, so the
     // agent's own page cannot say yes for its owner.
     if (route === "GET /.private/door") {

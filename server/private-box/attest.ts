@@ -35,7 +35,8 @@ export function guestOf(quote: Buffer, collateral: Collateral, nowSecs: number):
 /** Verifies a quote against Intel's root. Intel signs and dates the collateral, so where it is fetched from could at most
  * show an older one. Intel is asked first: Phala runs the machines that are judged by it. */
 export const verifyQuote: QuoteVerifier = async (quote) => {
-  const collateral = await getCollateralFromPcs(quote).catch(() => getCollateral(PHALA_PCCS_URL, quote));
+  // With a code, as an error of the network has: it says nothing about the machine.
+  const collateral = await getCollateralFromPcs(quote).catch(() => getCollateral(PHALA_PCCS_URL, quote)).catch((cause: unknown) => { throw Object.assign(new Error("Intel's statements about the machine could not be fetched.", { cause }), { code: "ENOCOLLATERAL" }); });
   return guestOf(quote, collateral, Math.floor(Date.now() / 1000));
 };
 

@@ -4,23 +4,31 @@ import { spawn } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
+import type { Space } from "./wallet.ts";
+
 /** The databases at the top of the agent's data folder that its server keeps open, and the folder their copies go in. */
 export const DATABASES = ["messages.db", "runtime.db", "bursts.db"];
 export const STAGE = "backup-stage";
+/** The random bytes that fill up a save, at the top of the folder that is kept. */
+export const PADDING = ".save-padding";
 /** What says that the agent's server is running, and on which machine. Put back on the next one, it would keep the server
  * there from starting, as if two ran on the same files. */
 const RUNNING = ["openmausbot-server.lease", ".openmausbot-server-child"];
 
 export interface Vault {
   /** Puts back the newest snapshot, or makes the store when there is none, then saves on a timer. Refuses when the newest
-   * is older than `savedAt`, which the owner saw before: the store has been rolled back. */
-  open(token: string, key: string, savedAt: number): Promise<void>;
+   * is older than `savedAt`, which the owner saw before: the store has been rolled back. An owner whose computer saw none,
+   * with 0, is asked: nothing is put back before `asks` resolves, given when the newest was made. */
+  open(space: Space, token: string, key: string, savedAt: number, asks: (newest: number) => Promise<void>): Promise<void>;
   /** The relay replaced this box's token. */
   retoken(token: string): void;
   /** Saves what is there now, also when another save is under way. */
   save(): Promise<void>;
   /** When the newest snapshot was made, in unix milliseconds. */
   savedAt(): number | null;
+  /** Whether what is here came after what a computer saw saved at that time: put back from it or a newer one, or saved here.
+   * The newest save cannot tell. It is new even when the box started from old files. */
+  follows(savedAt: number): boolean;
   close(): Promise<void>;
 }
 
@@ -37,12 +45,24 @@ export interface VaultOptions {
   log?: (line: string) => void;
 }
 
+/** Where the relay keeps each space's store (docs/arbos/PRIVATE-AGENTS.md). */
+const STORES: Record<Space, string> = { sealed: "vault", open: "open-vault" };
 /** restic's exit code for "there is no repository here"; any other failure must never be taken for an empty store. */
 const NO_REPOSITORY = 10;
 /** For a repository another key opens. */
 const WRONG_KEY = 12;
 /** And for "saved, but a file could not be read": an agent at work deletes files while they are being saved. */
 const SAVED_IN_PART = 3;
+const MB = 1024 ** 2;
+/** What a save is filled up to, so that Arbos cannot tell from its size what was done. Above the last one, to a multiple of it. */
+const SIZES = [1, 4, 16, 64].map((size) => size * MB);
+/** restic's own files about a save, which come on top of what it says it will add. */
+const OVERHEAD = 16 * 1024;
+/** How many random bytes to add to a save of `added` bytes. */
+export const padding = (added: number) => {
+  const least = added + OVERHEAD, top = SIZES.at(-1)!;
+  return (SIZES.find((size) => size >= least) ?? Math.ceil(least / top) * top) - least;
+};
 const KEEP = ["--keep-last", "12", "--keep-hourly", "24", "--keep-daily", "14", "--keep-weekly", "8"];
 /** In saves by the timer, and at its first of each boot. An owner who is turning the box off does not wait for it. */
 const PRUNE_EVERY = 100;
@@ -55,7 +75,8 @@ interface Snapshot { id: string; at: number }
 export function createVault(options: VaultOptions): Vault {
   const { home, data } = options, log = options.log ?? console.log;
   const stage = join(data, STAGE);
-  let token = "", key = "", last: Snapshot | null = null, unshown = "", timer: NodeJS.Timeout | undefined, saves = 0, saving: Promise<void> | null = null;
+  let store = "", token = "", key = "", last: Snapshot | null = null, base: number | null = null, timer: NodeJS.Timeout | undefined, saves = 0, saving: Promise<void> | null = null;
+  const own = new Set<number>();
 
   /** As the folder's owner, so that what is put back is the agent's own again and this root process never opens its files. */
   const run = (command: string, args: string[], env: NodeJS.ProcessEnv = {}) => new Promise<{ code: number | null; out: string }>((resolve, reject) => {
@@ -69,7 +90,7 @@ export function createVault(options: VaultOptions): Vault {
   });
   // Its cache, sealed as the store is, stays in the gate. Without one it asks Arbos for every folder's list on its own.
   const restic = (...args: string[]) => run(options.restic ?? "restic", [...args, "--retry-lock", "2m"], {
-    RESTIC_REPOSITORY: `rest:${options.relay}/private/vault/`, RESTIC_PASSWORD: key, RESTIC_REST_USERNAME: "box", RESTIC_REST_PASSWORD: token,
+    RESTIC_REPOSITORY: `rest:${options.relay}/private/${store}/`, RESTIC_PASSWORD: key, RESTIC_REST_USERNAME: "box", RESTIC_REST_PASSWORD: token,
   });
   const must = async (what: string, result: Promise<{ code: number | null; out: string }>, also?: number) => {
     const { code, out } = await result;
@@ -87,14 +108,16 @@ export function createVault(options: VaultOptions): Vault {
     // of them may not open. A database that could not be staged goes as it is, rather than not at all.
     const staged = existsSync(data) ? (await run(process.execPath, [options.snapshot, data])).out.split("\n").filter((name) => DATABASES.includes(name)) : [];
     const live = staged.flatMap((name) => [name, `${name}-wal`, `${name}-shm`].flatMap((file) => ["--exclude", join(data, file)]));
-    const out = await must("The box could not save its files.", restic("backup", home, "--json", "--host", "box", "--skip-if-unchanged", "--exclude", join(home, ".cache"), "--exclude", join(home, ".npm"), ...RUNNING.flatMap((name) => ["--exclude", join(data, name)]), ...live), SAVED_IN_PART);
-    // restic names the snapshot it made, or none when nothing changed since the last. A store that does not show that one
-    // has lost it, or holds it back, and a later save that changes nothing does not make up for it.
-    unshown = /"snapshot_id":"([0-9a-f]{8,64})"/.exec(out)?.[1] ?? unshown;
-    const shown = await newest();
-    if (!shown || !shown.id.startsWith(unshown) || shown.at < (last?.at ?? 0)) throw new Error("The box saved its files, but its storage does not show them.");
-    unshown = "";
+    const backup = async (...more: string[]) => must("The box could not save its files.", restic("backup", home, "--json", "--host", "box", "--exclude", join(home, ".cache"), "--exclude", join(home, ".npm"), ...RUNNING.flatMap((name) => ["--exclude", join(data, name)]), ...live, ...more), SAVED_IN_PART);
+    // Also when nothing changed: a save that is not made says so. One that cannot be filled up, on a full disk, is made as it is.
+    // The last filling is replaced, so it does not count: after a save that failed it would, and show that one's size.
+    const filling = join(home, PADDING), added = Number(/"data_added_packed":(\d{1,15})\b/.exec(await backup("--dry-run", "--exclude", filling))?.[1] ?? 0);
+    await run("sh", ["-c", 'head -c "$1" /dev/urandom > "$2" || { rm -f "$2"; exit 1; }', "sh", String(padding(added)), filling]);
+    const made = /"snapshot_id":"([0-9a-f]{8,64})"/.exec(await backup())?.[1], shown = await newest();
+    // A store that does not show the snapshot that restic made has lost it, or holds it back.
+    if (!made || !shown?.id.startsWith(made) || shown.at < (last?.at ?? 0)) throw new Error("The box saved its files, but its storage does not show them.");
     last = shown;
+    own.add(shown.at);
     if (prune && saves++ % PRUNE_EVERY === 0) await restic("forget", "--host", "box", ...KEEP, "--prune");
   };
 
@@ -105,19 +128,20 @@ export function createVault(options: VaultOptions): Vault {
   };
 
   const vault: Vault = {
-    async open(newToken, newKey, savedAt) {
-      token = newToken; key = newKey;
+    async open(space, newToken, newKey, savedAt, asks) {
+      store = STORES[space]; token = newToken; key = newKey;
       // Already open, and only what came after it failed: the box's own files are the newest there are.
       if (timer) return;
       const { code } = await restic("cat", "config");
       if (code === NO_REPOSITORY && savedAt) throw new Error(ROLLED_BACK);
-      if (code === NO_REPOSITORY) await must("The box could not make its storage. If this wallet has nothing saved, `arbos-private down --erase` clears what is in the way.", restic("init"));
+      if (code === NO_REPOSITORY) await must("The box could not make its storage. If you have nothing saved in either of your spaces, `arbos-private down --erase` clears what is in the way.", restic("init"));
       else if (code === WRONG_KEY) throw new Error("This account's saved files belong to another wallet. Open the box with that one.");
       else if (code !== 0) throw new Error("The box could not open its storage.");
       // A box that crashed left its lock behind, and there is only ever one box a wallet.
       await restic("unlock", "--remove-all");
       const shown = await newest();
       if ((shown?.at ?? 0) < savedAt) throw new Error(ROLLED_BACK);
+      if (shown && !savedAt) await asks(shown.at);
       if (shown) {
         // By its id: asked for "the latest", the store could show another one than it just did.
         await must("The box could not put its files back.", restic("restore", shown.id, "--target", "/"));
@@ -128,12 +152,14 @@ export function createVault(options: VaultOptions): Vault {
         }
         last = shown;
       }
+      base = shown?.at ?? 0;
       // Only from here on: a save before this point would put an empty box on top of the owner's files.
       timer = setInterval(() => { if (!saving) saveNow(true).catch((error: Error) => log(`vault: ${error.message}`)); }, options.everyMs ?? 5 * 60_000);
     },
     retoken(newToken) { token = newToken; },
     save: () => timer ? saveNow() : Promise.reject(new Error("The box is not open.")),
     savedAt: () => last?.at ?? null,
+    follows: (savedAt) => base === null || savedAt <= base || own.has(savedAt),
     async close() { if (timer) { clearInterval(timer); await saveNow(); } },
   };
   return vault;

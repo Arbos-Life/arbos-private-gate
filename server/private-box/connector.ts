@@ -20,8 +20,9 @@ import { boxEvidenceSchema, pinnedRelease, spkiHashOf, verifyBox, verifyQuote, t
 import { askedHeaders, joinUpgrade, passAnswer, refuseUpgrade, SESSION_HEADER } from "./proxy.ts";
 import published from "./release.json" with { type: "json" };
 import { rentalStatement } from "./rentals.ts";
+import { createKeyCheck, keyProofSchema, SHOWN_MODELS, type KeyCheck } from "./sealed.ts";
 import { ROLLED_BACK } from "./vault.ts";
-import { FINNEY, keyfileOf, openStatement, publicKeyOf, walletFromKeyfile, type Wallet } from "./wallet.ts";
+import { FINNEY, keyfileOf, openStatement, publicKeyOf, SPACES, walletFromKeyfile, type Space, type Wallet } from "./wallet.ts";
 
 export { keyfileOf, walletFromKeyfile };
 
@@ -115,7 +116,11 @@ const ask = (url: URL, agent: Agent, method = "GET", body?: unknown, headers: Ou
       const cert = (res.socket as TLSSocket).getPeerX509Certificate();
       let text = "";
       for await (const chunk of res) if ((text += chunk).length > 2 * 1024 * 1024) throw new Error("The box sent too much.");
-      resolve({ status: res.statusCode ?? 0, body: JSON.parse(text), cert });
+      const status = res.statusCode ?? 0;
+      let answer: unknown;
+      // Something on the way to the box answers in words of its own, as a gateway does while a box is down.
+      try { answer = JSON.parse(text); } catch { throw Object.assign(new Error("The box did not answer."), { code: "ENOANSWER" }); }
+      resolve({ status, body: answer, cert });
     } catch (error) { reject(error as Error); }
   });
   asked.once("timeout", () => asked.destroy(Object.assign(new Error("The box did not answer."), { code: "ETIMEDOUT" })));
@@ -129,6 +134,7 @@ export async function attest(url: string, release: BoxRelease, verify: QuoteVeri
   const nonce = randomBytes(32).toString("hex"), first = new Agent({ rejectUnauthorized: false });
   try {
     const { status, body, cert } = await ask(new URL(`/.private/attestation?nonce=${nonce}`, url), first);
+    if (status === 429 || status >= 500) throw Object.assign(new Error("The box could not be checked now."), { code: "ENOANSWER" });
     if (status !== 200 || !cert) throw new Error("The box did not prove what it is.");
     const spkiHash = spkiHashOf(cert);
     const evidence = boxEvidenceSchema.parse(body);
@@ -142,21 +148,52 @@ export async function attest(url: string, release: BoxRelease, verify: QuoteVeri
   } finally { first.destroy(); }
 }
 
-/** Checks the box again, now, and says what was checked, then `left`, then all that someone else needs to check it for themselves. */
-export async function proof(url: string, release: BoxRelease, verify?: QuoteVerifier, left = ""): Promise<string> {
-  const { spkiHash, nonce, evidence, agent } = await attest(url, release, verify);
-  agent.destroy();
-  return `This private box proved itself at ${new Date().toISOString()}.
-
-Machine: Intel signed its quote just now, and its platform is up to date.
+const modelsSchema = z.array(z.object({ model: z.string().min(1).max(200).regex(/^[\w./:@+-]+$/), at: z.number().int().nonnegative(), proof: keyProofSchema }).strict()).max(SHOWN_MODELS);
+/** What a box answered when it was checked, for anyone to check again. */
+const proofSchema = z.object({ v: z.literal(1), checked: z.iso.datetime(), nonce: z.string().regex(/^[0-9a-f]{64}$/), tls_key_sha256: z.string().regex(/^[0-9a-f]{64}$/), box: boxEvidenceSchema, models: modelsSchema }).strict();
+type ProofFile = z.infer<typeof proofSchema>;
+/** Each model used, and why its machine's proof does not hold now, if it does not. */
+export interface ModelResult { model: string; at: number; problem: string | null }
+export interface Proof { file: ProofFile; models: ModelResult[]; text: string }
+type ModelCheck = Pick<KeyCheck, "check">;
+const judged = (models: ProofFile["models"], keys: ModelCheck): Promise<ModelResult[]> =>
+  Promise.all(models.map(async ({ model, at, proof }) => ({ model, at, problem: await keys.check(model, proof).then(() => null, (error: Error) => error.message) })));
+const resultText = (release: BoxRelease, key: string, models: ModelResult[]) => `Machine: genuine. Intel signed for it, and its platform is up to date.
 Guest image: one this build of arbos-private knows.
-Program: ${release.compose_hash}
-This connection's key: ${spkiHash}
+Program: the release this build expects, ${release.compose_hash}
+The key it answered with: ${key}
 
-${left}To check it yourself, see "What is checked" in docs/arbos/PRIVATE-AGENTS.md. This is what the box answered.
-
-${JSON.stringify({ nonce, tls_key_sha256: spkiHash, ...evidence }, null, 2)}
+${models.map(({ model, at, problem }) => `Model: ${model}, by Chutes, last used ${new Date(at).toISOString()}. ${problem ? `NOT PROVED: ${problem}` : "Its machine proved itself. Which model it runs is Chutes' word."}`).join("\n") || "Model: none used since the box was turned on."}
 `;
+
+/** `attest`, telling a box that does not hold from one that could not be asked. */
+const proven = (url: string, release: BoxRelease, verify?: QuoteVerifier) => attest(url, release, verify).catch((error: Error) => {
+  throw unanswered(error) ? error : new Failure("unproven", error.message);
+});
+
+/** Checks the box again, now, and the machine of every model that its agent last used. Throws when the box does not hold. */
+export async function proof(at: BoxLink, release: BoxRelease, verify?: QuoteVerifier, keys: ModelCheck = createKeyCheck()): Promise<Proof> {
+  const { spkiHash, nonce, evidence, agent } = await proven(at.url, release, verify);
+  agent.destroy();
+  const { body } = await ask(new URL("/.private/models", at.url), at.agent, "GET", undefined, { [SESSION_HEADER]: at.session });
+  const used = z.object({ v: z.literal(1), models: modelsSchema }).parse(body).models, models = await judged(used, keys);
+  const file: ProofFile = { v: 1, checked: new Date().toISOString(), nonce, tls_key_sha256: spkiHash, box: evidence, models: used };
+  return { file, models, text: `This private box was checked at ${file.checked}.
+
+${resultText(release, spkiHash, models)}
+${await leftText(at)}To check it yourself, save the proof and run \`arbos-private check <file>\`. This is what the box answered.
+
+${JSON.stringify(file, null, 2)}
+` };
+}
+
+/** Checks a proof that somebody saved. It shows that such a box ran and what its models' machines were, not whose it was,
+ * nor when: whoever saved the file wrote the time in it. */
+export async function checkFile(text: string, release: BoxRelease, verify?: QuoteVerifier, keys: ModelCheck = createKeyCheck()): Promise<{ text: string; holds: boolean }> {
+  const file = proofSchema.parse(JSON.parse(text));
+  await verifyBox(file.box, { nonce: file.nonce, spkiHash: file.tls_key_sha256 }, release, verify);
+  const models = await judged(file.models, keys);
+  return { text: resultText(release, file.tls_key_sha256, models), holds: models.every(({ problem }) => !problem) };
 }
 
 const doorSchema = z.object({ v: z.literal(1), sites: z.array(z.string()), asked: z.array(z.string().max(300)),
@@ -194,10 +231,12 @@ async function answerDoor(link: () => BoxLink | undefined, wallet: Wallet, asks:
 }
 
 /** What went out of the box, by its gate's own account. The agent has no other way out, and cannot write here. */
-async function leftText({ url, agent, session }: BoxLink): Promise<string> {
+async function leftText({ url, agent, session, space }: BoxLink): Promise<string> {
   const { sites, totals, left } = doorSchema.parse((await ask(new URL("/.private/door", url), agent, "GET", undefined, { [SESSION_HEADER]: session })).body);
   const lines = left.toReversed().map(({ at, how, what, bytes }) => `${new Date(at).toISOString()}  ${how.padEnd(7)} ${what}${bytes ? ` (${bytes} bytes)` : ""}`);
-  return `Sites you let your agent send to, until the box is turned off: ${sites.join(", ") || "none"}
+  return `${space === "sealed" ? "This is your sealed space: its gate opens no site to your agent." : "This is your open space: its gate lets your agent use the web, and asks you before it sends to a site."}
+
+Sites you let your agent send to, until the box is turned off: ${sites.join(", ") || "none"}
 
 What left the box, by the gate's own account. In all, since it was turned on:
 
@@ -213,35 +252,38 @@ ${lines.join("\n") || "Nothing yet."}
 const errorOf = (body: unknown) => z.object({ error: z.object({ type: z.string().optional(), message: z.string() }) }).safeParse(body).data?.error, refusalOf = (body: unknown) => errorOf(body)?.message;
 
 /** Whether an error is the network's, which has a code: that says nothing about what the box is. */
+const OLDER = "The box runs on files older than this computer saw saved. Stop it with `arbos-private down --force`, then `arbos-private up --accept-older` starts it from them.";
 const unanswered = (error: NodeJS.ErrnoException) => Boolean(error.code ?? (error.cause as NodeJS.ErrnoException | undefined)?.code);
 
 /** Opens an attested box: signs for this very box and request, and only then hands over the relay token and vault key.
- * `newToken` is asked last, so that a box which proves nothing costs no token. The box starts no agent on files older than `savedAt`. */
-export async function openBox(url: string, wallet: Wallet, newToken: () => Promise<string>, release: BoxRelease, verify?: QuoteVerifier, savedAt = 0): Promise<{ agent: Agent; session: string }> {
-  const { agent, spkiHash } = await attest(url, release, verify).catch((error: Error) => {
-    throw unanswered(error) ? error : new Failure("unproven", error.message);
-  });
-  const token = await newToken();
-  const challenge = z.object({ nonce: z.string().regex(/^[0-9a-f]{64}$/), expires: z.number().int() }).parse((await ask(new URL("/.private/challenge", url), agent, "POST", {})).body);
-  const body = JSON.stringify({ token, vaultKey: wallet.vaultKey, savedAt });
+ * `newToken` is asked last, so that a box which proves nothing costs no token. The box starts no agent on files older than `savedAt`.
+ * A box that somebody opened is joined in the space it was opened for. One that nobody did becomes the wallet's space, and only
+ * where the caller `claims` it: which space a box is, is for the person to choose. */
+export async function openBox(url: string, wallet: Wallet, newToken: () => Promise<string>, release: BoxRelease, verify?: QuoteVerifier, savedAt: (wallet: Wallet) => number = () => 0, claims = true): Promise<Omit<BoxLink, "url">> {
+  const { agent, spkiHash } = await proven(url, release, verify);
+  const { space, ...challenge } = z.object({ nonce: z.string().regex(/^[0-9a-f]{64}$/), expires: z.number().int(), space: z.enum(SPACES).nullable() }).parse((await ask(new URL("/.private/challenge", url), agent, "POST", {})).body);
+  if (!space && !claims) { agent.destroy(); throw new Failure("gone", "The private box is on, and not opened yet. `arbos-private up` opens it."); }
+  const token = await newToken(), inside = space ? wallet.in(space) : wallet;
+  const body = JSON.stringify({ token, space: inside.space, vaultKey: inside.vaultKey, savedAt: savedAt(inside) });
   const statement = openStatement({ box: spkiHash, address: wallet.address, ...challenge, body });
   const opened = await ask(new URL("/.private/open", url), agent, "POST", { address: wallet.address, statement, signature: wallet.sign(statement), body });
+  if (errorOf(opened.body)?.type === "older_files") throw new Failure("older", OLDER);
   if (opened.status !== 200) throw new Error(refusalOf(opened.body) ?? "The box did not open.");
-  return { agent, session: z.object({ session: z.string() }).parse(opened.body).session };
+  return { agent, space: inside.space, session: z.object({ session: z.string() }).parse(opened.body).session };
 }
 
-export interface BoxLink { url: string; agent: Agent; session: string }
+export interface BoxLink { url: string; agent: Agent; session: string; space: Space }
 export async function boxStatus({ url, agent, session }: BoxLink) {
   const { body } = await ask(new URL("/.private/status", url), agent, "GET", undefined, { [SESSION_HEADER]: session });
-  return z.object({ state: z.enum(["locked", "starting", "open", "failed"]), error: z.string().optional(), saved_at: z.number().nullable() }).parse(body);
+  return z.object({ state: z.enum(["locked", "starting", "asking", "open", "failed"]), error: z.string().optional(), saved_at: z.number().nullable() }).parse(body);
 }
 
 // ---- This computer ---------------------------------------------------------------------------------------------------
 
-/** When this wallet's newest snapshot known to this computer was made. Arbos keeps the snapshots and could hold the
+/** When this wallet's newest snapshot in its space known to this computer was made. Arbos keeps the snapshots and could hold the
  * newest back; only the owner's side can remember that there was one. */
 export function lastSaved(wallet: Wallet, folder = join(homedir(), ".arbos-private")) {
-  const file = join(folder, `${wallet.address}.json`);
+  const file = join(folder, `${wallet.address}${wallet.space === "sealed" ? "" : `.${wallet.space}`}.json`);
   return {
     read(): number {
       let text: string;
@@ -279,18 +321,19 @@ const SEARCH = "web search";
 const SENDS_MAIL = /:(?:25|465|587)$/;
 /** Serves the box's app to this computer's browser. Another program or web page here must not get in, so the first
  * visit carries `key`, later ones a strict cookie, and a request for any other host name is refused. */
-export function serveLocally(link: () => BoxLink, relink: () => void, wallet: Wallet, prove: (link: BoxLink) => Promise<string>) {
+export function serveLocally(link: () => BoxLink | undefined, relink: () => void, wallet: Wallet, prove: (link: BoxLink) => Promise<string>) {
   // Security: a browser sends a cookie to every port of a host, so on 127.0.0.1 any program here could collect this one.
-  // This name is the wallet's own. It stays the same, and so the app keeps its settings in the browser.
-  const name = createHash("sha256").update(`arbos/private-host/v1\n${wallet.vaultKey}`).digest("hex").slice(0, 32);
+  // This name is the wallet's own in one space. It stays the same, and so the app keeps its settings in the browser. The
+  // open space has another, or its page could read what the sealed one's left there.
+  const name = ({ space }: BoxLink) => createHash("sha256").update(`arbos/private-host/v1\n${wallet.in(space).vaultKey}`).digest("hex").slice(0, 32);
   let port = 0;
   const key = randomBytes(32).toString("hex"), cookie = randomBytes(32).toString("hex");
   const equal = (a: string, b: string) => { const [x, y] = [Buffer.from(a), Buffer.from(b)]; return x.length === y.length && timingSafeEqual(x, y); };
-  const host = () => `${name}.localhost:${port}`;
+  const host = () => { const at = link(); return at ? `${name(at)}.localhost:${port}` : ""; };
   const known = (req: IncomingMessage) => req.headers.host === host() && (!req.headers.origin || req.headers.origin === `http://${host()}`)
     && (req.headers.cookie ?? "").split("; ").some((pair) => pair.startsWith(`${COOKIE}=`) && equal(pair.slice(COOKIE.length + 1), cookie));
   const forward = (req: IncomingMessage, path = req.url) => {
-    const { url, agent, session } = link();
+    const { url, agent, session } = link()!;
     // The path goes as it came: read as an address, one that starts with // would name another host.
     return request(new URL(url), { agent, method: req.method, path, headers: { ...askedHeaders(req), ...(req.headers.upgrade ? { connection: "Upgrade", upgrade: req.headers.upgrade } : {}), [SESSION_HEADER]: session } });
   };
@@ -309,6 +352,8 @@ export function serveLocally(link: () => BoxLink, relink: () => void, wallet: Wa
         res.writeHead(worked ? 200 : 400, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" });
         res.end(worked ? "Signed in. You can close this tab and go back to Arbos." : "This sign-in did not work. Close this tab, go back to Arbos and try again.");
       };
+      // A box can still be starting: the sign-in began in one that is gone.
+      if (!link()) return say(false);
       const returned = forward(req, `${SIGN_IN_RETURN}?${kept}`);
       returned.once("response", (from) => { from.resume(); say(from.statusCode === 200); }).once("error", () => { if (!res.headersSent) say(false); });
       return void returned.end();
@@ -317,7 +362,7 @@ export function serveLocally(link: () => BoxLink, relink: () => void, wallet: Wa
     if (req.method === "GET" && url.pathname === "/.private/proof") {
       // Answered here and not by the box: it is this computer that does the checking.
       const say = (status: number, text: string) => { res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }); res.end(text); };
-      return void prove(link()).then((text) => say(200, text), (error: Error) => say(502, notProved(error)));
+      return void prove(link()!).then((text) => say(200, text), (error: Error) => say(502, notProved(error)));
     }
     // Security: the rest of these are the gate's, and only this program may ask for them: the page is the agent's to write.
     // The same test of the same reading of the path as the gate's.
@@ -346,8 +391,9 @@ export function serveLocally(link: () => BoxLink, relink: () => void, wallet: Wa
   const servers = ["127.0.0.1", "::1"].map((address) => ({ address, server: createServer(handle).on("upgrade", upgrade) }));
   return {
     key,
-    /** Resolves with the address to open. */
-    async listen(wanted: number): Promise<string> {
+    /** The page's address, once there is a box. */
+    address: () => `http://${host()}`,
+    async listen(wanted: number): Promise<void> {
       for (const { address, server } of servers) {
         try { await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port || wanted, address, resolve); }); } catch (error) {
           // This computer has no IPv6.
@@ -356,7 +402,6 @@ export function serveLocally(link: () => BoxLink, relink: () => void, wallet: Wa
         }
         port = (server.address() as AddressInfo).port;
       }
-      return `http://${host()}`;
     },
     close() { for (const { server } of servers) { server.close(); server.closeAllConnections(); } },
   };
@@ -367,8 +412,12 @@ export function serveLocally(link: () => BoxLink, relink: () => void, wallet: Wa
 const HELP = `arbos-private: an agent only you can read, paid for and opened with a Bittensor hotkey
 
   up      start your private agent, or connect to it, and open it on this computer
+          --open starts your open space, where agents can use the web and your apps. The sites
+          there can read what they send. They cannot see the files of your sealed space.
           --accept-older starts it even when files this computer saw saved are missing
   verify  check the running box again, and list what your agent opened and sent
+          --save <file> keeps the proof. It shows which models you used, and when.
+  check <file>  check such a proof. It needs no wallet and nothing from Arbos
   fund    show the address to send TAO to, and your balance
   down    save the agent and stop the box
           --force stops it without that last save, --erase also deletes everything saved
@@ -385,19 +434,29 @@ async function atArbos<T>(relay: string, wallet: Wallet, visit: (arbos: Arbos) =
   try { return await visit(arbos); } finally { await arbos.signOut(); }
 }
 
-/** How a box is opened. `signal` ends the wait for it. */
-interface Opening { acceptOlder?: boolean | undefined; verify?: QuoteVerifier | undefined; signal?: AbortSignal | undefined }
+/** How a box is opened. `signal` ends the wait for it. `recalls` asks the person whether what was saved at that time is the
+ * last they did, which a computer that never saw this space saved cannot know. Without it no box is opened that asks. */
+interface Opening { recalls?: ((savedAt: number) => Promise<boolean>) | undefined; claims?: boolean | undefined; acceptOlder?: boolean | undefined; verify?: QuoteVerifier | undefined; keys?: ModelCheck | undefined; signal?: AbortSignal | undefined }
 
-async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box: Box, { acceptOlder = false, verify, signal }: Opening = {}): Promise<BoxLink> {
-  const url = box.url!, seen = lastSaved(wallet), link = { url, ...await openBox(url, wallet, () => arbos.token(box.id), release, verify, acceptOlder ? 0 : seen.read()) };
-  for (const since = Date.now(); ; await pause(1_000, signal)) {
+async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box: Box, { acceptOlder = false, recalls, claims, verify, signal }: Opening = {}): Promise<BoxLink> {
+  const url = box.url!, link = { url, ...await openBox(url, wallet, () => arbos.token(box.id), release, verify, (inside) => acceptOlder ? 0 : lastSaved(inside).read(), claims) }, seen = lastSaved(wallet.in(link.space));
+  for (let since = Date.now(); ; await pause(1_000, signal)) {
     const { state, error, saved_at } = await patiently(() => boxStatus(link), signal);
     if (state === "open") {
       if (acceptOlder) seen.forget();
       // It may have been started from another computer, which could not know of the newer files.
-      if ((saved_at ?? 0) < seen.read()) throw new Failure("older", "The box runs on files older than this computer saw saved. Stop it with `arbos-private down --force`, then `arbos-private up --accept-older` starts it from them.");
+      if ((saved_at ?? 0) < seen.read()) throw new Failure("older", OLDER);
       seen.write(saved_at);
       return link;
+    }
+    if (state === "asking" && saved_at) {
+      if (!acceptOlder && !recalls) { link.agent.destroy(); throw new Failure("gone", "The private box is on, and waits for you to say whether its newest saved files are your last. `arbos-private up` asks you."); }
+      if (!acceptOlder && !await recalls!(saved_at)) { link.agent.destroy(); throw new Failure("older", "You worked after the newest save that Arbos shows, so someone may have removed or held back a later one. `arbos-private up --accept-older` starts from what is left."); }
+      signal?.throwIfAborted();
+      // The person's time to answer is not the box's to start.
+      since = Date.now();
+      // Refused when another computer answered first, which the next status shows.
+      await patiently(() => ask(new URL("/.private/confirm", url), link.agent, "POST", { saved_at }, { [SESSION_HEADER]: link.session }), signal);
     }
     if (state === "failed") throw error === ROLLED_BACK ? new Failure("older", error) : new Error(error ?? "The box did not start.");
     // A large agent takes its time to come back.
@@ -426,7 +485,7 @@ async function settled(arbos: Arbos, signal?: AbortSignal): Promise<Box | undefi
   }
 }
 
-/** Connects to the wallet's box. When there is none it starts one, which costs, unless `create` is false. */
+/** Connects to the wallet's box. When there is none it starts one, which costs. With `create` false it only joins one that is open. */
 export async function started(arbos: Arbos, wallet: Wallet, release: BoxRelease, { create = true, ...opening }: Opening & { create?: boolean | undefined } = {}): Promise<BoxLink> {
   const { signal } = opening, before = await settled(arbos, signal);
   let box = before;
@@ -449,7 +508,7 @@ export async function started(arbos: Arbos, wallet: Wallet, release: BoxRelease,
       await pause(3_000, signal);
     }
     await answers(box.url, undefined, undefined, signal);
-    return await connected(arbos, wallet, release, box, opening);
+    return await connected(arbos, wallet, release, box, { ...opening, claims: create });
   } catch (error) {
     // One this run started would go on costing. One that was there before may hold unsaved work.
     const stopped = !before && await patiently(() => arbos.close(id)).then(() => true, () => false);
@@ -463,7 +522,12 @@ const fund = async (arbos: Arbos) => console.log(`Balance: $${(await arbos.balan
 async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, force: boolean, verify?: QuoteVerifier): Promise<Box | undefined> {
   const box = await arbos.box();
   if (box?.state === "running" && !force) {
-    const link = await connected(arbos, wallet, release(), box, { verify }).catch((error: Error) => { throw new Error(`${error.message} The box was left running. --force stops it, and keeps what was saved before.`); });
+    const link = await connected(arbos, wallet, release(), box, { verify, claims: false }).catch((error: Error) => {
+      // One that nobody opened since it started holds nothing to save.
+      if (kindOf(error) === "gone") return null;
+      throw new Error(`${error.message} The box was left running. --force stops it, and keeps what was saved before.`);
+    });
+    if (!link) { await patiently(() => arbos.close(box.id)); return box; }
     // To stop a rented machine, the box may have to sign in once more where the owner already agreed to. Nothing new is asked now.
     let saving = true;
     void answerDoor(() => saving ? link : undefined, wallet, () => pause(1_000).then(() => null));
@@ -473,14 +537,14 @@ async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, 
       const why = `${refusalOf(body) ?? "The box could not save the agent."} The box was left running. --force stops it, and keeps what was saved before.`;
       throw errorOf(body)?.type === "rental_open" ? new Failure("rented", why) : new Error(why);
     }
-    lastSaved(wallet).write(z.object({ saved_at: z.number().nullable() }).parse(body).saved_at);
+    lastSaved(wallet.in(link.space)).write(z.object({ saved_at: z.number().nullable() }).parse(body).saved_at);
   }
   if (box) await patiently(() => arbos.close(box.id));
   return box;
 }
 
-/** Deletes everything the agent saved, once its box is gone. */
-const erased = async (arbos: Arbos, wallet: Wallet) => { await settled(arbos); await arbos.erase(); lastSaved(wallet).forget(); };
+/** Deletes everything that was saved in either space, once the box is gone. */
+const erased = async (arbos: Arbos, wallet: Wallet) => { await settled(arbos); await arbos.erase(); for (const space of SPACES) lastSaved(wallet.in(space)).forget(); };
 
 const down = async (arbos: Arbos, wallet: Wallet, force: boolean, erase: boolean) => {
   if (erase) {
@@ -494,11 +558,13 @@ const down = async (arbos: Arbos, wallet: Wallet, force: boolean, erase: boolean
   console.log(erase ? "Stopped, and the saved files are deleted." : !box ? "No private box is running." : force ? "Stopped without a last save. `up` brings back what was saved before." : "Stopped. Your agent is saved, and `up` brings it back.");
 };
 
-const verify = async (arbos: Arbos, wallet: Wallet) => {
+const verify = async (arbos: Arbos, wallet: Wallet, save?: string) => {
   const release = pinnedRelease(published), box = await arbos.box();
   if (box?.state !== "running" || !box.url) throw new Error("No private box is running.");
-  const link = await connected(arbos, wallet, release, box);
-  console.log(await proof(link.url, release, undefined, await leftText(link)));
+  const link = await connected(arbos, wallet, release, box, { claims: false });
+  const { text, file } = await proof(link, release);
+  if (save) writeFileSync(save, JSON.stringify(file), { mode: 0o600 });
+  console.log(text);
   link.agent.destroy();
 };
 
@@ -509,8 +575,9 @@ interface Joining extends Opening {
 /** Joins this computer to the wallet's box, starting one when there is none, and keeps it joined when the box restarts.
  * `lost` is told of a box that is gone or can no longer be trusted, and `say` everything worth knowing. */
 async function connect({ relay, wallet, release, port, say, lost, asks, ...opening }: Joining & { relay: string; wallet: Wallet; release: BoxRelease }) {
-  const { verify } = opening;
-  let link: BoxLink | undefined, linking = false, closed = false;
+  const { verify, keys } = opening;
+  let link: BoxLink | undefined, linking = false, closed = false, watching: NodeJS.Timeout | undefined;
+  const close = () => { closed = true; clearInterval(watching); local.close(); link?.agent.destroy(); };
   const relink = async () => {
     if (linking || closed) return;
     linking = true;
@@ -520,9 +587,12 @@ async function connect({ relay, wallet, release, port, say, lost, asks, ...openi
         const box = await arbos.box();
         if (box?.state !== "running" || !box.url) throw new Failure("gone", "The private box has stopped. Your agent is saved: run `arbos-private up` to start it again.");
         await answers(box.url);
-        return connected(arbos, wallet, release, box, { verify });
+        // Only the box that this computer was joined to becomes the same space again. Another one is for whoever started it to open.
+        return connected(arbos, wallet.in(link!.space), release, box, { verify, claims: box.url === link!.url });
       });
       if (closed) return next.agent.destroy();
+      // Opened anew from another computer. The page here is the first space's, and may not become the second's.
+      if (next.space !== link!.space) { next.agent.destroy(); throw new Failure("gone", "The private box was turned on for your other space. Run `arbos-private up` to join it."); }
       link?.agent.destroy();
       link = next;
       say("Connected to the box again.");
@@ -535,19 +605,24 @@ async function connect({ relay, wallet, release, port, say, lost, asks, ...openi
     await pause(5_000);
     linking = false;
   };
-  const proved = async (at: BoxLink) => proof(at.url, release, verify, await leftText(at));
-  const local = serveLocally(() => link!, () => void relink(), wallet, proved);
+  /** Security: a box that no longer proves itself is let go of at once. */
+  const proved = (at: BoxLink) => proof(at, release, verify, keys).catch((error: unknown) => {
+    if (kindOf(error) === "unproven" && !closed) { close(); say(error); lost(error as Error); }
+    throw error;
+  });
+  const local = serveLocally(() => link, () => void relink(), wallet, async (at) => (await proved(at)).text);
   // The port and this computer's own notes come first too. Nobody has the key to this page before it is given out below.
-  lastSaved(wallet).read();
+  for (const space of SPACES) lastSaved(wallet.in(space)).read();
   try {
-    const address = await local.listen(port);
+    await local.listen(port);
     link = await atArbos(relay, wallet, (arbos) => started(arbos, wallet, release, opening));
+    const address = local.address(), { space } = link;
     void answerDoor(() => closed ? undefined : link, wallet, asks);
-    const watching = setInterval(() => { boxStatus(link!).then(({ saved_at }) => lastSaved(wallet).write(saved_at)).catch(() => {}); }, 60_000);
-    return { address, start: `${address}/?key=${local.key}`,
-      /** The same text as the page's own "See the proof", for a window the box has no part in: the page is the agent's, and can draw anything. */
-      proof: () => proved(link!).catch(notProved),
-      close() { closed = true; clearInterval(watching); local.close(); link!.agent.destroy(); } };
+    watching = setInterval(() => { boxStatus(link!).then(({ saved_at }) => lastSaved(wallet.in(space)).write(saved_at)).catch(() => {}); }, 60_000);
+    return { space, address, start: `${address}/?key=${local.key}`,
+      /** For a window the box has no part in: the page is the agent's, and can draw anything. */
+      proof: () => proved(link!),
+      close };
   } catch (error) { local.close(); throw error; }
 }
 
@@ -559,38 +634,46 @@ async function up(relay: string, wallet: Wallet, port: number, acceptOlder: bool
     ? `Your agent wants to rent machines at ${site}. It signs in there with your key and can spend the balance you have there. That site, and whoever runs a rented machine, can learn anything your agent sends them. Allow it until the box is off? [y/N] `
     : site === SEARCH ? "Your agent wants to search the web. Arbos and the search company, Desearch, see each search, which can hold anything your agent knows. Allow it until the box is off? [y/N] "
     : `Your agent wants to send things to ${site}. ${SENDS_MAIL.test(site) ? "It can then send email to anyone, with anything it knows." : "That site can then learn anything your agent knows."} Allow it until the box is off? [y/N] `)).trim());
-  const { start, close } = await connect({ relay, wallet, release, port, acceptOlder, asks, say: (line) => line instanceof Error ? report(line) : console.log(line), lost: () => {} });
-  console.log(`The box proved what it runs, and is yours.\nOpen ${start}\nCtrl+C disconnects. The box keeps working, and costs, until \`arbos-private down\`.`);
+  const recalls = async (at: number) => /^no?$/i.test((await terminal.question(`Your newest save was made at ${new Date(at).toLocaleString()}. This computer never saw your agent saved, so it cannot tell whether a later one is missing. Did you work after that? [Y/n] `)).trim());
+  const { space, start, close } = await connect({ relay, wallet, release, port, acceptOlder, asks, recalls, say: (line) => line instanceof Error ? report(line) : console.log(line), lost: () => {} });
+  console.log(`The box proved what it runs, and is yours. This is your ${space} space.\nOpen ${start}\nCtrl+C disconnects. The box keeps working, and costs, until \`arbos-private down\`.`);
   await new Promise<void>((resolve) => { process.once("SIGINT", resolve); terminal.once("SIGINT", resolve); });
   terminal.close();
   close();
 }
 
 /** What the desktop app does with a private account. Null in a build that has no published box to trust. */
-export function privateAccounts(relay: string, release: BoxRelease | null = Object.keys(published).length ? pinnedRelease(published) : null, verify?: QuoteVerifier) {
+export function privateAccounts(relay: string, release: BoxRelease | null = Object.keys(published).length ? pinnedRelease(published) : null, verify?: QuoteVerifier, keys?: ModelCheck) {
   return release && {
     /** A session for the app itself and never the box, by the wallet's signature: `device` is its name in the account. */
     enter: (wallet: Wallet, device: string) => grant(relay, wallet, device),
     /** The account as it is now: whether its box is on, its credit, what an hour costs (null when Arbos offers none), and where to send TAO. */
     account: (wallet: Wallet) => atArbos(relay, wallet, async (arbos) => {
-      const [box, offer, balance, deposit] = await Promise.all([settled(arbos), arbos.offer(), arbos.balance(), arbos.depositAddress().catch(() => null)]);
-      return { on: Boolean(box), balance, deposit, price: offer.enabled && offer.usd_per_hour_micros !== null ? offer.usd_per_hour_micros / 1e6 : null };
+      const [box, offer, balance, deposit] = await Promise.all([arbos.box(), arbos.offer(), arbos.balance(), arbos.depositAddress().catch(() => null)]);
+      // One that is shutting down is off to its owner. Whatever needs it gone waits for that itself.
+      return { on: Boolean(box) && box?.state !== "closing", balance, deposit, price: offer.enabled && offer.usd_per_hour_micros !== null ? offer.usd_per_hour_micros / 1e6 : null };
     }),
-    connect: (wallet: Wallet, options: Joining) => connect({ relay, wallet, release, verify, ...options }),
+    connect: (wallet: Wallet, options: Joining) => connect({ relay, wallet, release, verify, keys, ...options }),
     turnOff: (wallet: Wallet, force = false) => atArbos(relay, wallet, async (arbos) => { await stopped(arbos, wallet, () => release, force, verify); }),
     erase: (wallet: Wallet) => atArbos(relay, wallet, (arbos) => erased(arbos, wallet)),
   };
 }
 
 async function main(): Promise<void> {
-  const { values, positionals: [command = "help"] } = parseArgs({ allowPositionals: true, options: { wallet: { type: "string" }, relay: { type: "string", default: "https://relay.arbos.life" }, port: { type: "string", default: "8717" }, force: { type: "boolean", default: false }, erase: { type: "boolean", default: false }, "accept-older": { type: "boolean", default: false } } });
+  const { values, positionals: [command = "help", path] } = parseArgs({ allowPositionals: true, options: { wallet: { type: "string" }, relay: { type: "string", default: "https://relay.arbos.life" }, port: { type: "string", default: "8717" }, force: { type: "boolean", default: false }, erase: { type: "boolean", default: false }, "accept-older": { type: "boolean", default: false }, open: { type: "boolean", default: false }, save: { type: "string" } } });
+  if (command === "check" && path) {
+    const { text, holds } = await checkFile(readFileSync(path, "utf8"), pinnedRelease(published));
+    console.log(text);
+    if (!holds) process.exitCode = 1;
+    return;
+  }
   if (!["up", "verify", "fund", "down"].includes(command)) return void console.log(HELP);
   if (!values.wallet) throw new Error("Name your hotkey file with --wallet.");
   const relay = new URL(values.relay).origin;
   if (!relay.startsWith("https://") && !/^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(relay)) throw new Error("--relay must be an https address.");
   const wallet = walletFromKeyfile(readFileSync(values.wallet, "utf8"));
-  if (command === "up") return up(relay, wallet, Number(values.port), values["accept-older"]);
-  await atArbos(relay, wallet, (arbos) => command === "fund" ? fund(arbos) : command === "verify" ? verify(arbos, wallet) : down(arbos, wallet, values.force, values.erase));
+  if (command === "up") return up(relay, wallet.in(values.open ? "open" : "sealed"), Number(values.port), values["accept-older"]);
+  await atArbos(relay, wallet, (arbos) => command === "fund" ? fund(arbos) : command === "verify" ? verify(arbos, wallet, values.save) : down(arbos, wallet, values.force, values.erase));
 }
 
 if (import.meta.main) main().catch((error: unknown) => { report(error); process.exitCode = 1; });

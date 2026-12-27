@@ -1,0 +1,22 @@
+# Writes each release of the private box into Sigstore's public log, which Arbos neither runs nor can edit. GitHub signs
+# it for this repository, so there is no key to keep. docs/arbos/PRIVATE-AGENTS.md says how to check a release against it.
+name: Log the release
+on:
+  push:
+    branches: [main]
+    paths: [server/private-box/release.json]
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: server/private-box/release.json

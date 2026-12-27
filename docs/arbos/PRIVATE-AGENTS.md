@@ -38,7 +38,28 @@ Some features stay, in a form that asks Arbos nothing:
 
 This covers what is built in. The next section covers everything else that the agent's program could do.
 
+## Two spaces
+
+A private account has two spaces. Each has agents, chats and files of its own, saved under a key of its own, and runs on a
+machine of its own. One is on at a time.
+
+- **Sealed** is the one that a box is unless its owner's wallet signed otherwise. Its door stays shut: no page, no search,
+  no connected app, no package to install, no rented machine, and no question to the owner that could open one. Files,
+  code, memory, several agents and the models that prove their machine work as ever.
+- **Open** is the space for the web. The door asks its owner site by site, as the next section says.
+
+The gate enforces this, not the agent. It learns the space from the body that the owner's wallet signs, and keeps it until
+the box restarts, also when the start fails. The box gets the storage key of that space and never the other's, so
+an agent in the open space has no way to read a sealed file. To move a file, download it in one space and attach it
+in the other.
+
+In the desktop app the page of each space has an address of its own, so neither reads what the other left in the
+browser. The window's title names the space, and only the app can set it. From the sealed space no link opens. The app
+offers to copy the address instead, because the agent wrote it and could have put anything it knows in it.
+
 ## The door
+
+This is the door of the open space. In the sealed one it is shut.
 
 The agent's source is not public, so nobody outside Arbos can check that it is honest. The box is built so that this
 matters little: the agent holds the owner's words, and has no way of its own to send them anywhere.
@@ -68,8 +89,8 @@ opens TLS itself, so it sees each request in full. These are its rules.
 
 The door counts what it opened and sent at each site for as long as the box is on. It also keeps the last thousand of
 these, and the last thousand that it refused, with the first 500 letters of each. The agent cannot change them.
-"See the proof" in the app's menu shows all this in a window of the app's own. The same words in the settings are drawn by the
-agent's page, so go by the menu.
+"Verified private" in the app's menu, and there "See the proof", shows all this in a window of the app's own. In a browser the
+agent's page draws those words, so go by the app.
 
 The agent also writes the page that the owner looks at, and that page runs on the owner's computer, not behind the door.
 So the connector holds it to the box's address with a content security policy. A browser has no policy for WebRTC or for
@@ -202,8 +223,34 @@ The answer does not say whose box it is, because anyone who knows the box's addr
 Step 2 comes before step 3 for a reason: the guest writes the RTMR3 events itself, so they mean something only once the
 guest image is known. The `os-image-hash` event is therefore not used.
 
-The connector then speaks only to that TLS key. "See the proof" in the app's account settings, and `verify`, do all of
-this again and show the evidence. The connector answers for that page itself, because a box cannot vouch for its own check.
+The connector then speaks only to that TLS key.
+
+### "Verified private"
+
+This entry in the desktop app's menu and account settings does all of that again, and then checks the models. `verify` does the same in
+a terminal. The answer is a dialog of the app's own, which the agent's page can open but neither draw nor answer.
+
+| Line | What the owner's computer checked just now |
+|---|---|
+| Machine | steps 1 and 2 |
+| Program | steps 3 and 4 |
+| Model | for each of the last 8 models used, step 3 of "Private inference" for the machine that last answered |
+
+The gate keeps the evidence it accepted for those machines, and `GET /.private/models` gives it to the owner's session. The connector
+runs the same public code on it (`check` in `sealed.ts`), and gets the list of models and guest images from Chutes itself. So it asks
+Intel or Phala, Chutes and NVIDIA, who see the owner's IP address. NVIDIA also sees that machine's GPU evidence. None is told the wallet.
+
+A box that no longer holds is let go of at once. A check that could not be made says so and changes nothing. A model that does
+not hold is named, and the dialog no longer says "Verified private".
+
+**Save the proof** writes one JSON file with the evidence for the box and the models. `arbos-private check <file>` runs those checks
+on it with no wallet and nothing from Arbos, and exits with 1 when a model does not hold. The file names the models used and when,
+but no wallet, chat or key that opens anything. What it does not show:
+
+- Whose box it was, or when it was checked. Whoever saved the file wrote the time and chose the nonce.
+- A box of another release than the one that build pins.
+- Models that Chutes no longer lists, or guest images it no longer publishes. They count as not proved.
+- Which model a machine runs beyond Chutes' word: the proof covers the machine, its image and its key.
 
 ## Claiming and unlocking
 
@@ -211,8 +258,8 @@ A box takes no configuration from the relay or the host but the registry's login
 wallet to sign an `open` statement becomes the owner until the box restarts. If someone else claims it first, the measured
 gate refuses the real owner and keeps nothing they sent.
 
-`POST /.private/challenge` gives `{nonce, expires}`. `POST /.private/open` takes `{address, statement, signature, body}`,
-where `body` is a string holding the JSON `{token, vaultKey, savedAt}` and `statement` is these lines:
+`POST /.private/challenge` gives `{nonce, expires, space}`, where `space` is the one the box was opened as, or null. `POST /.private/open` takes `{address, statement, signature, body}`,
+where `body` is a string holding the JSON `{token, space, vaultKey, savedAt}`, with `space` one of `sealed` and `open`, and `statement` is these lines:
 
 ```
 arbos/private-box/v1
@@ -226,7 +273,12 @@ expires:<unix seconds>
 body:<SHA-256 of body>
 ```
 
-The gate checks every line, accepts the nonce once, and answers with a session token held in memory on both sides.
+The gate checks every line, accepts the nonce once, and answers with a session token held in memory on both sides. It
+answers 409 `other_space` when the box was opened as the other space. A computer that joins an opened box therefore uses the
+space it is, and sends that one's key. A box that nobody opened yet becomes the space that the person turns on, and is never
+opened by a computer that only joins. When a box restarts, a computer that was joined to it opens it as the space it was. When two
+computers turn on different spaces at once, the first decides. The app of the other then asks whether to switch, and
+`up` says which space it joined.
 
 ## Disk and storage
 
@@ -242,17 +294,31 @@ Within one boot the gate never starts twice. A second start would not know its o
 be there for whoever signed next. If the gate stops, the box stays shut until the machine restarts.
 
 What survives is the snapshot. The gate runs restic over the agent's `/work`, every five minutes and
-once more before `down` stops it. A machine stopped any other way may be cut off during its last save. restic
-encrypts on the box. The key is HKDF-SHA256 of the wallet's secret, with the salt `arbos/private-vault/v1` and the
-address as info. The relay and Hippius hold only ciphertext. A signature cannot stand in for the secret here, because
+once more before `down` stops it. A machine stopped any other way may be cut off during its last save.
+
+Each of these saves is made whether or not anything changed, and random bytes fill it up to 1, 4, 16 or 64 MB, or to a
+multiple of 64 MB. So the relay and Hippius do not learn from it when the owner works, or how much was written beyond
+those steps. A test with restic 0.20.0 on 2026-12-26 uploaded 1.03 MB for an idle save, and the same for one with 900 KB of new
+data. What they can still tell is about how many files changed, because restic's lists of files are uploads
+of their own: 1 KB for one file and 15 KB for three hundred. They also see the last save before `down`, and the clean-up of old snapshots. On
+a disk with no room for the filling, it is deleted again and the save is made without it.
+
+restic encrypts on the box. The key is HKDF-SHA256 of the wallet's secret, with the address as info and
+the salt `arbos/private-vault/v1` for the sealed space or `arbos/private-open-vault/v1` for the open one. The relay and Hippius hold only ciphertext. A signature cannot stand in for the secret here, because
 sr25519 signatures are random.
 
 The relay could delete the newest snapshot or hold it back, so that an agent starts from old files. The connector
-therefore remembers when the newest one it saw was made (`~/.arbos-private`) and sends that as `savedAt`. The box does not
+therefore remembers when the newest one it saw of each space was made (`~/.arbos-private`) and sends that as `savedAt`. The box does not
 start on anything older unless the owner says `--accept-older`, and the connector uses no box that already runs on
-something older. It puts back the very snapshot it compared, and reports
+something older. The box remembers what it started from and what it saved itself, and refuses a computer whose note is
+neither: by the time of its newest save alone, a box on old files looks new after five minutes. It puts back the very snapshot it compared, and reports
 a save only when the store then shows it. A computer that never connected before has nothing to
-compare with.
+compare with, and sends 0.
+
+The box then says when the newest snapshot was made (state `asking`), puts nothing back and starts nothing. The person
+is asked whether they worked after that, and `POST /.private/confirm` with that very time goes on. If another of the owner's
+computers opens the box meanwhile, its own note answers for them. A box that waits has nothing to save, so turning it
+off writes nothing over what may be old. An empty store is not asked about: an agent that is gone shows by itself.
 
 The snapshots are in a bucket of their own, apart from the one the owner's other agents can use. `.cache` and `.npm` in
 the agent's home are not saved.
@@ -285,13 +351,14 @@ The relay bills from the token counts that Chutes sends beside the encrypted str
 
 In the Arbos desktop app, choose "Use a private account" on the sign-in screen. The button shows only in a build whose
 `release.json` names a published box. The app then creates a key, or takes a key file, and shows the credit, the price
-and the address to send TAO to. It starts nothing, and nothing costs, until the person presses "Turn on". The box then opens in the
+and the address to send TAO to. It starts nothing, and nothing costs, until the person presses "Turn on", which turns on the sealed space, or "Turn on open space", which warns first. The box then opens in the
 same window as any Arbos agent.
 
 The app holds the connector in its own process (`electron/arbos-private.mjs`). The key is kept encrypted by the
 system's credential store, and an app that has none does not keep it. A new key is used only once its copy is saved.
 Quitting the app leaves the box on, but a quit waits for a box that is being turned off. "Turn off your private computer" in the account settings saves the agent and ends the
-cost. Signing out does the same and removes the key from the computer. The page of the box can only ask for this. The
+cost. Signing out does the same and removes the key from the computer. "Open space" there, or "Sealed space" in the open one,
+saves this space, turns it off and turns the other on. The page of the box can only ask for this. The
 app asks the person first.
 
 **Encrypted chats with people** open in a window of the app's own (`electron/arbos-private-chats.mjs`), from the menu, the
@@ -314,7 +381,7 @@ node connector.js fund --wallet <hotkey file>
 node connector.js up --wallet <hotkey file>
 ```
 
-`up` prints a link that opens the agent's usual app. The link's host is a name made from the wallet, under `.localhost`,
+`up` turns on the sealed space, and `up --open` the open one. It prints a link that opens the agent's usual app. The link's host is a name made from the wallet, under `.localhost`,
 so that other programs on the computer do not receive the app's cookie. `verify` checks the box again, and `down` saves
 the agent and stops the box. `up` stops a box that it started and that does not prove itself. Wallets in browser extensions cannot be used, because they do not give out the secret the
 storage key is made from.
@@ -348,19 +415,32 @@ the hash is that of what runs. When Phala changes one of them, the relay refuses
 Phala ran the builder for the first time on 2026-12-25, on the gate's first public commit. The machine's proof held against
 Intel's root, and for that program and image alone. No box has run there yet.
 
+The desktop app checks the box, so its updates matter as much. While a private account is on this computer, the Mac app
+looks for a new version but downloads none before the person agrees. Apple's signature shows that an update is ours.
+
+### The public log
+
+Each `release.json` pushed to `main` of the public repository is signed by GitHub for that repository and written into
+Sigstore's public log (`.github/workflows/release.yml` there). Arbos neither runs that log nor can edit it. The repository's
+history can be rewritten, and GitHub's own copy of the signature can be deleted. The log's entry is meant to stay.
+
 ## Checking a release yourself
 
 The connector trusts two things in `release.json`: the compose hash and the guest measurements. These steps tie both to
 source you can read, all but the inside of the agent's image.
 
-1. Compute the measurements with `dstack-mr`, from dstack's production guest image, for `MACHINE` in `release.ts`. The box
+1. Run `gh attestation verify server/private-box/release.json -R Arbos-Life/arbos-private-gate`. It passes only for a release
+   that this repository logged, and names the commit and the time. The app does not look this up itself: it trusts the
+   `release.json` it was built with, so compare that one. The log makes a release that only some people get visible to whoever looks. It
+   does not prevent one.
+2. Compute the measurements with `dstack-mr`, from dstack's production guest image, for `MACHINE` in `release.ts`. The box
    and the builder of its gate run on the same one. Compare them with `release.json`. **Do not take them from the
    publisher.** A guest that the publisher changed could sign any claim, and only these numbers show it.
-2. Check out the public repository and run `pnpm install --frozen-lockfile`. Then run `node deploy/arbos-private/build.ts
+3. Check out the public repository and run `pnpm install --frozen-lockfile`. Then run `node deploy/arbos-private/build.ts
    check <https git url> <commit> <gate@sha256:…> <agent@sha256:…> <proof.json> <your measurements>`. It passes only when
    that guest ran exactly this builder on that commit, the result was that gate, `release.json` pins a box of it beside
    that agent, and the source you checked out differs from that commit in `release.json` alone.
-3. Run `node deploy/arbos-private/bundle.mjs`, and compare the SHA-256 of `dist-server/private-box/connector.js` with the
+4. Run `node deploy/arbos-private/bundle.mjs`, and compare the SHA-256 of `dist-server/private-box/connector.js` with the
    connector you were given. The same source gives the same file.
 
 The proof rests on Intel and dstack's guest image, as every box does, and on the two Docker Hub images that `build.ts` names
@@ -380,7 +460,7 @@ A person's device token opens these:
 | `GET /private/boxes`, `GET /private/boxes/{id}` | `{v:1, boxes:[box]}`, box |
 | `DELETE /private/boxes/{id}` | 204, also when already closed |
 | `POST /private/boxes/{id}/token` | `{v:1, token}`; the box's earlier token works for one more hour, so that a save under way ends well |
-| `DELETE /private/vault` | 204; removes every snapshot. 409 while a box is open, because it could still save |
+| `DELETE /private/vault` | 204; removes every snapshot of both spaces. 409 while a box is open, because it could still save |
 
 A box is `{v:1, id, owner, state, url, compose_hash, usd_per_hour_micros, created_at, ready_at, closed_at, error}`, with
 `state` one of `creating`, `running`, `closing`, `closed`, `failed`. `id` is `pb_` and 32 hex digits. Times are unix
@@ -396,7 +476,7 @@ A box token (`pbx_` and 64 hex digits) opens these and nothing else:
 | `GET /private/spend?days=30` | as `GET /me/credits/spend`: the owner's own spending, one total a kind |
 | `POST /private/e2e/lease` | `{chute_id, instances}`, a confidential chute and the 1 to 256 instances to choose from → `{v:1, instance_id, e2e_pubkey, nonce, expires_at}` |
 | `POST /private/e2e/invoke` | headers `x-chute-id`, `x-instance-id`, `x-e2e-nonce`; the sealed bytes, at most 8 MiB → Chutes' event stream |
-| `/private/vault/…` | restic's REST protocol v2, the token as a bearer or as the Basic password |
+| `/private/vault/…`, `/private/open-vault/…` | the sealed space's snapshots and the open one's: restic's REST protocol v2, the token as a bearer or as the Basic password |
 
 The relay creates a box only when the host's compose hash equals the configured one. A box is charged by the minute from
 the time it is ready. When the credit is spent the box is closed; its snapshots stay. The credit must be a deposit, or a
@@ -419,12 +499,19 @@ which the connector does after each visit, leaves it. An account with an open bo
   sealed at once would close this, but Chutes then leaves out the token counts the relay bills by. Chutes' next format
   numbers the pieces; move to it when its API serves it.
 - The size of each piece is visible to the relay, and may let it guess at some of the text.
+- A sealed space is not without any trace. Arbos sees when a model is called, which one, how much went in and out, how large
+  the snapshots are and when they are made, and that the agent looks at its balance. A dishonest agent could signal with
+  these, as the limit on slow signals below says.
+- An address copied from the sealed space and opened elsewhere tells its site whatever the agent put in it.
+- Anyone who can reach a box can ask which space it was opened as.
+- A box's token reaches the snapshots of both spaces, as ciphertext. A gate that broke could delete or copy the other
+  space's, and could not read them.
 - A stranger who floods the box with requests can slow or stop the owner's connection. They learn nothing. `down --force`
   stops the box without connecting to it.
 - An agent that is tricked by what it reads can act as its owner inside the box if its inner sandbox is off. The compose
   gives the sandbox what it needs. Check that it reports on in the first real box.
 - What the agent's image does inside the box is Arbos' word ("Two images"). Its digest is checked, and its contents are not.
-- A dishonest agent could still signal, slowly. It could choose which links to open, among pages that Arbos prepared. The
+- A dishonest agent could still signal, slowly. In the open space it could choose which links to open, among pages that Arbos prepared. The
   door opens at most 300 links a day at a site and 3,000 in all, which is a few kilobytes a day. When it
   opens them says something too. It could vary how long and how many its model calls are, whose token counts the relay sees
   and the owner pays for, or how large its snapshots are. Nothing here stops these. They could carry a password or a short

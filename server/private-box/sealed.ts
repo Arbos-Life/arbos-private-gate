@@ -82,10 +82,17 @@ export async function* openStream(stream: AsyncIterable<Uint8Array>, answerKey: 
 
 const measurementSchema = z.object({ version: z.string(), gpu_count: z.number().int(), mrtd: z.string(), rtmr0: z.string(), rtmr1: z.string(), rtmr2: z.string(), rtmr3: z.string() });
 const workloadSchema = z.object({ image_digest: z.string().regex(/^sha256:[0-9a-f]{64}$/), chute_id: z.string(), config_id: z.string() });
-const evidenceSchema = z.object({ evidence: z.array(z.object({
+const machineSchema = z.object({
   instance_id: z.string().regex(/^[\w-]{1,128}$/), quote: z.string(), workload: workloadSchema.nullish(), gpu_evidence_raw: z.string().nullish(), nvswitch_evidence_raw: z.string().nullish(),
-})).max(1000) });
-type Evidence = z.infer<typeof evidenceSchema>["evidence"][number];
+});
+const evidenceSchema = z.object({ evidence: z.array(machineSchema).max(1000) });
+type Evidence = z.infer<typeof machineSchema>;
+
+/** All that shows that a machine runs a model and holds a key, for anyone to check again. */
+export const keyProofSchema = z.object({ chute_id: z.uuid(), nonce: z.string().regex(/^[0-9a-f]{64}$/), public_key: z.string().max(4096), evidence: machineSchema.strict() }).strict();
+export type KeyProof = z.infer<typeof keyProofSchema>;
+/** Of how many models the gate keeps the last proof. One can be over 100 KB, and the connector reads 2 MB at most. */
+export const SHOWN_MODELS = 8;
 
 const catalogSchema = z.object({ data: z.array(z.object({ id: z.string().min(1).max(200), chute_id: z.uuid().nullish(), confidential_compute: z.boolean().nullish() })).max(5000) });
 
@@ -113,17 +120,19 @@ const EVIDENCE_TIMEOUT_MS = 75_000;
  * relay, and one fetch covers every instance of a model. NVIDIA judges the GPUs. */
 export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "https://llm.chutes.ai", nvidia = "https://nras.attestation.nvidia.com", fetchImpl = fetch, verify = verifyQuote, now = Date.now }: { base?: string; catalog?: string; nvidia?: string; fetchImpl?: typeof fetch; verify?: QuoteVerifier; now?: () => number } = {}) {
   type Fetched = { at: number; nonce: string; evidence: Evidence[]; rows: z.infer<typeof measurementSchema>[] };
-  const fetched = new Map<string, Promise<Fetched>>(), accepted = new Map<string, number>();
+  const fetched = new Map<string, Promise<Fetched>>(), accepted = new Map<string, { until: number; proof: KeyProof }>();
   const read = async <T>(url: string, schema: z.ZodType<T>, init: RequestInit = {}): Promise<T> => {
     const response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(EVIDENCE_TIMEOUT_MS), ...init });
     if (!response.ok) throw new Error(`${new URL(url).hostname} answered ${response.status}.`);
     return schema.parse(await response.json());
   };
+  const catalogued = async () => (await read(`${catalog}/v1/models`, catalogSchema)).data.flatMap(({ id, chute_id, confidential_compute }) => confidential_compute && chute_id ? [{ id, chuteId: chute_id }] : []);
+  const images = async () => (await read(`${base}/servers/tdx/measurements`, z.array(measurementSchema))).filter(({ version }) => provesModel(version));
   const ask = (chuteId: string): Promise<Fetched> => {
     const asked = (async () => {
       const nonce = randomBytes(32).toString("hex");
-      const [{ evidence }, rows] = await Promise.all([read(`${base}/chutes/${encodeURIComponent(chuteId)}/evidence?nonce=${nonce}`, evidenceSchema), read(`${base}/servers/tdx/measurements`, z.array(measurementSchema))]);
-      return { at: now(), nonce, evidence: evidence.filter(({ workload }) => workload), rows: rows.filter(({ version }) => provesModel(version)) };
+      const [{ evidence }, rows] = await Promise.all([read(`${base}/chutes/${encodeURIComponent(chuteId)}/evidence?nonce=${nonce}`, evidenceSchema), images()]);
+      return { at: now(), nonce, evidence: evidence.filter(({ workload }) => workload), rows };
     })();
     fetched.set(chuteId, asked);
     asked.catch(() => { if (fetched.get(chuteId) === asked) fetched.delete(chuteId); });
@@ -145,12 +154,20 @@ export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "http
       throw new Error("NVIDIA does not vouch for the model's GPUs.");
     }
   };
+  const holds = async ({ chute_id, nonce, public_key, evidence }: KeyProof, rows: Fetched["rows"]) => {
+    const guest = await verify(Buffer.from(evidence.quote, "base64"));
+    const row = rows.find((row) => (["mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3"] as const).every((name) => row[name].toLowerCase() === guest[name]));
+    if (!row) throw new Error("The model's machine runs no image of Chutes' that proves its model.");
+    const key = sha256(nonce, public_key);
+    if (!guest.reportData.subarray(0, 32).equals(expectedBinding(evidence, chute_id, key))) throw new Error("The model's key does not belong to its machine.");
+    await checkGpus(evidence.gpu_evidence_raw!, row.gpu_count, key.toString("hex"));
+  };
   let last = new Set<string>();
   return {
     /** The confidential models that some machine can prove it runs, and the chute that serves each. Security: from Chutes
      * itself, because whoever answers this decides which model a name stands for. */
     async models(): Promise<{ id: string; chuteId: string }[]> {
-      const listed = (await read(`${catalog}/v1/models`, catalogSchema)).data.flatMap(({ id, chute_id, confidential_compute }) => confidential_compute && chute_id ? [{ id, chuteId: chute_id }] : []);
+      const listed = await catalogued();
       const proved = await Promise.all(listed.map(({ chuteId }) => known(chuteId).then(({ evidence }) => evidence.length > 0, () => null)));
       // One whose proof could not be asked for stays if it had one: the agent moves chats off a model that is gone, for good.
       const kept = listed.filter(({ chuteId }, i) => proved[i] ?? last.has(chuteId));
@@ -160,19 +177,23 @@ export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "http
     },
     /** The machines that can prove they run this model. `again` asks anew, for when none of those last known is up. */
     machines: async (chuteId: string, again = false): Promise<string[]> => (await known(chuteId, again ? AGAIN_MS : KEEP_MS)).evidence.map(({ instance_id }) => instance_id),
-    async accept(chuteId: string, instanceId: string, publicKey: string): Promise<void> {
-      const id = `${chuteId}\n${instanceId}\n${publicKey}`;
-      if ((accepted.get(id) ?? 0) > now()) return;
+    /** Resolves with what proved the key, once it did. */
+    async accept(chuteId: string, instanceId: string, publicKey: string): Promise<KeyProof> {
+      const id = `${chuteId}\n${instanceId}\n${publicKey}`, before = accepted.get(id);
+      if (before && before.until > now()) return before.proof;
       const { at, nonce, rows, evidence: all } = await known(chuteId), evidence = all.find((entry) => entry.instance_id === instanceId);
       if (!evidence) throw new Error("Chutes has no proof for this machine.");
-      const guest = await verify(Buffer.from(evidence.quote, "base64"));
-      const row = rows.find((row) => (["mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3"] as const).every((name) => row[name].toLowerCase() === guest[name]));
-      if (!row) throw new Error("The model's machine runs no image of Chutes' that proves its model.");
-      const key = sha256(nonce, publicKey);
-      if (!guest.reportData.subarray(0, 32).equals(expectedBinding(evidence, chuteId, key))) throw new Error("The model's key does not belong to its machine.");
-      await checkGpus(evidence.gpu_evidence_raw!, row.gpu_count, key.toString("hex"));
-      for (const [old, until] of accepted) if (until <= now()) accepted.delete(old);
-      accepted.set(id, at + KEEP_MS);
+      const proof = { chute_id: chuteId, nonce, public_key: publicKey, evidence };
+      await holds(proof, rows);
+      for (const [old, { until }] of accepted) if (until <= now()) accepted.delete(old);
+      accepted.set(id, { until: at + KEEP_MS, proof });
+      return proof;
+    },
+    /** Resolves when a proof that somebody kept holds for the model of this name, by what Chutes lists now. */
+    async check(model: string, proof: KeyProof): Promise<void> {
+      const [listed, rows] = await Promise.all([catalogued(), images()]);
+      if (!listed.some(({ id, chuteId }) => id === model && chuteId === proof.chute_id)) throw new Error("Chutes does not list this model for that machine.");
+      await holds(proof, rows);
     },
   };
 }

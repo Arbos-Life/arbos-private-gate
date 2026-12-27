@@ -156,6 +156,8 @@ export const bounded = (server: ReturnType<typeof createServer>) => { server.max
  * out, so its model calls come through here, as a tunnel or as a request. Nothing leaves the box by it, and the gate asks
  * for the box's token. */
 const GATE = "gate:7700";
+/** What the agent reads in a sealed space, whatever it asks for. */
+const SEALED = "This is the owner's sealed space, and nothing leaves it for the web. They can turn on their open space in the settings, and give this task to an agent there.";
 
 export function createDoor(options: DoorOptions) {
   const now = options.now ?? Date.now, resolve = options.resolve ?? resolveName, reachable = options.reachable ?? isPublic, portOf = options.portOf ?? ((port: number) => port);
@@ -179,6 +181,8 @@ export function createDoor(options: DoorOptions) {
   /** The sites the owner is asked about now, and who waits for each. */
   const asked = new Map<string, { site: string; signAt?: number; done: Promise<boolean | string>; answer: (yes: boolean | string) => void }>();
   let changed = Promise.withResolvers<void>();
+  /** Until the owner's wallet says that this is their open space. */
+  let sealed = true;
 
   const under = (host: string, site: string) => host === site || host.endsWith(`.${site}`);
   const forbidden = (host: string) => options.never.some((site) => under(host, site));
@@ -249,8 +253,14 @@ export function createDoor(options: DoorOptions) {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-arbos-door": status < 400 ? "ok" : "closed" });
     res.end(`${JSON.stringify(body)}\n`);
   };
-  /** In words for the agent, which can then do something about it. */
-  const closed = (res: ServerResponse, host: string, why: string) => say(res, 403, { error: "closed", site: host, message: why });
+  /** In words for the agent, which can then do something about it. In a browser the owner may be the one who looks, so its page tells them first. */
+  const closed = (res: ServerResponse, host: string, why: string) => {
+    if (!res.req.headers.accept?.includes("text/html")) return say(res, 403, { error: "closed", site: host, message: why });
+    const text = (words: string) => words.replace(/[&<>"]/g, (sign) => `&#${sign.charCodeAt(0)};`);
+    const owner = sealed ? text(why) : `Your private computer asks you before it opens a new address. To open this one, type it in the address bar again and choose Allow.</p><p><small>For the agent: ${text(why)}</small>`;
+    res.writeHead(403, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-arbos-door": "closed" });
+    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${text(host)} is not open</title><style>body{font:16px/1.5 system-ui;max-width:32em;margin:15vh auto;padding:0 1.5em}small{color:#767676}</style><h1>${text(host)} is not open</h1><p>${owner}</p>\n`);
+  };
   const askWords = (site: string) => `This box opens only links that it found by a search or on a page. To open this address, search for it: curl -G http://door/search --data-urlencode q="…". To send anything to ${site}, to sign in there or to use its API, ask the owner once: curl 'http://door/ask?site=${site}'.`;
 
   /** One request to one site, its address already known from the connection and not from anything the request says. */
@@ -377,6 +387,7 @@ export function createDoor(options: DoorOptions) {
    * the second is not for whatever runs in the agent's container. With a signature it could rent without the owner's tap,
    * so only the gate asks it, for a caller with the token that the agent's shell never sees. */
   const ask = async (text: string, signAt?: number): Promise<{ status: number; body: unknown }> => {
+    if (sealed) return { status: 403, body: { allowed: false, message: SEALED } };
     const site = text === SEARCH ? SEARCH : siteOf(text), rents = signAt !== undefined;
     if (!site) return { status: 400, body: { error: "bad_site", message: "Name one site, such as example.com, or an address and port, such as 192.0.2.7:22. Arbos itself cannot be allowed." } };
     if (rents && (!Number.isSafeInteger(signAt) || !Object.hasOwn(OFFERS, site))) return { status: 400, body: { error: "bad_site", message: `Machines are rented at ${LIUM} and ${TARGON}.` } };
@@ -430,6 +441,7 @@ export function createDoor(options: DoorOptions) {
     }
     if (options.gate && url.host === GATE) { req.url = url.pathname + url.search; return void options.gate().emit("request", req, res); }
     const host = hostOf(url.hostname);
+    if (sealed) { note("refused", `${req.method} ${plainUrl(url)}`); req.resume(); return closed(res, host, SEALED); }
     if (!(NAME.test(host) || isIP(host)) || forbidden(host)) { req.resume(); return closed(res, host, askWords(host)); }
     req.url = url.pathname + url.search;
     return pass(url.origin)(req, res);
@@ -447,7 +459,7 @@ export function createDoor(options: DoorOptions) {
     const refuse = (status: string) => { socket.end(`HTTP/1.1 ${status}\r\nX-Arbos-Door: closed\r\nConnection: close\r\n\r\n`); };
     const [, name = "", digits = ""] = /^(\[[0-9a-fA-F:.]+\]|[^:]+):(\d{1,5})$/.exec(req.url ?? "") ?? [], host = hostOf(name.replace(/\.$/, "")), port = Number(digits);
     if (!(NAME.test(host) || isIP(host)) || port < 1 || port > 65_535) return refuse("400 Bad Request");
-    if (forbidden(host)) { note("refused", `${host}:${port}`); return refuse("403 Forbidden"); }
+    if (sealed || forbidden(host)) { note("refused", `${host}:${port}`); return refuse("403 Forbidden"); }
     if (port === 443 || port === 80) {
       let site: Server;
       try { site = siteServer(host, port); } catch { return refuse("502 Bad Gateway"); }
@@ -469,6 +481,8 @@ export function createDoor(options: DoorOptions) {
 
   return {
     server, ca: made.ca, ask,
+    /** For a box that its owner opened as their open space. Until the box restarts there is no way back. */
+    open() { sealed = false; },
     /** The owner's side. Only the gate calls these, for a session the owner's wallet opened. */
     owner: {
       /** `signature` is the wallet's, for a question that `rents` machines. Without one, a yes still stands, and the next question gets one. */

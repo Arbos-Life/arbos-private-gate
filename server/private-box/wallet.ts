@@ -29,19 +29,29 @@ export function publicKeyOf(address: string): Buffer | null {
   return addressOf(publicKey) === address ? publicKey : null;
 }
 
-export interface Wallet { address: string; sign(text: string): string; vaultKey: string; chatKey: string }
+/** An account has two spaces, and a box is opened for one of them until it restarts. In the sealed one nothing of the agent's
+ * leaves for the web. The open one has a door that the owner answers for. */
+export const SPACES = ["sealed", "open"] as const;
+export type Space = typeof SPACES[number];
+/** Security: a key for each space, so that a box is handed no key to the other's files. */
+const VAULT_KEYS: Record<Space, string> = { sealed: "arbos/private-vault/v1", open: "arbos/private-open-vault/v1" };
+
+/** The key as it is used in one space, the sealed one unless said otherwise. */
+export interface Wallet { address: string; sign(text: string): string; space: Space; vaultKey: string; chatKey: string; in(space: Space): Wallet }
 
 export function walletFromSeed(seed: Uint8Array): Wallet {
   const secret = secretFromSeed(seed), address = addressOf(getPublicKey(secret));
   // From the seed and not from a signature: sr25519 signatures are random.
   const derived = (salt: string) => Buffer.from(hkdfSync("sha256", seed, salt, address, 32)).toString("hex");
-  return {
-    address,
+  const inSpace = (space: Space): Wallet => ({
+    address, space,
     sign: (text) => `0x${Buffer.from(sign(secret, Buffer.from(text))).toString("hex")}`,
-    vaultKey: derived("arbos/private-vault/v1"),
+    vaultKey: derived(VAULT_KEYS[space]),
     // The box is given the vault's key and never this one.
     chatKey: derived("arbos/private-chats/v1"),
-  };
+    in: inSpace,
+  });
+  return inSpace("sealed");
 }
 
 const keyfileSchema = z.object({ secretSeed: z.string().regex(/^0x[0-9a-fA-F]{64}$/), ss58Address: z.string() });
