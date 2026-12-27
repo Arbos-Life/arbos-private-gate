@@ -479,6 +479,9 @@ async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, 
   return box;
 }
 
+/** Deletes everything the agent saved, once its box is gone. */
+const erased = async (arbos: Arbos, wallet: Wallet) => { await settled(arbos); await arbos.erase(); lastSaved(wallet).forget(); };
+
 const down = async (arbos: Arbos, wallet: Wallet, force: boolean, erase: boolean) => {
   if (erase) {
     const asked = createInterface({ input: process.stdin, output: process.stdout });
@@ -487,7 +490,7 @@ const down = async (arbos: Arbos, wallet: Wallet, force: boolean, erase: boolean
     if (said.trim() !== "erase") throw new Error("Nothing was stopped or deleted.");
   }
   const box = await stopped(arbos, wallet, () => pinnedRelease(published), force || erase);
-  if (erase) { await settled(arbos); await arbos.erase(); lastSaved(wallet).forget(); }
+  if (erase) await erased(arbos, wallet);
   console.log(erase ? "Stopped, and the saved files are deleted." : !box ? "No private box is running." : force ? "Stopped without a last save. `up` brings back what was saved before." : "Stopped. Your agent is saved, and `up` brings it back.");
 };
 
@@ -575,6 +578,7 @@ export function privateAccounts(relay: string, release: BoxRelease | null = Obje
     }),
     connect: (wallet: Wallet, options: Joining) => connect({ relay, wallet, release, verify, ...options }),
     turnOff: (wallet: Wallet, force = false) => atArbos(relay, wallet, async (arbos) => { await stopped(arbos, wallet, () => release, force, verify); }),
+    erase: (wallet: Wallet) => atArbos(relay, wallet, (arbos) => erased(arbos, wallet)),
   };
 }
 

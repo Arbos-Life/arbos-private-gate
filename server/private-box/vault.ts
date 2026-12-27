@@ -44,7 +44,7 @@ const WRONG_KEY = 12;
 /** And for "saved, but a file could not be read": an agent at work deletes files while they are being saved. */
 const SAVED_IN_PART = 3;
 const KEEP = ["--keep-last", "12", "--keep-hourly", "24", "--keep-daily", "14", "--keep-weekly", "8"];
-/** In saves, and at the first of each boot: an owner who never stays for long would otherwise never prune. */
+/** In saves by the timer, and at its first of each boot. An owner who is turning the box off does not wait for it. */
 const PRUNE_EVERY = 100;
 /** A restic that hangs would otherwise stop every later save. */
 const RUN_MS = 60 * 60_000;
@@ -82,7 +82,7 @@ export function createVault(options: VaultOptions): Vault {
     return (kept ?? []).map(({ id, time }) => ({ id, at: Date.parse(time) })).sort((a, b) => b.at - a.at)[0] ?? null;
   };
 
-  const save = async () => {
+  const save = async (prune: boolean) => {
     // A live database is copied by SQLite itself, and its live files are left out: read while it is written to, a copy
     // of them may not open. A database that could not be staged goes as it is, rather than not at all.
     const staged = existsSync(data) ? (await run(process.execPath, [options.snapshot, data])).out.split("\n").filter((name) => DATABASES.includes(name)) : [];
@@ -95,12 +95,12 @@ export function createVault(options: VaultOptions): Vault {
     if (!shown || !shown.id.startsWith(unshown) || shown.at < (last?.at ?? 0)) throw new Error("The box saved its files, but its storage does not show them.");
     unshown = "";
     last = shown;
-    if (saves++ % PRUNE_EVERY === 0) await restic("forget", "--host", "box", ...KEEP, "--prune");
+    if (prune && saves++ % PRUNE_EVERY === 0) await restic("forget", "--host", "box", ...KEEP, "--prune");
   };
 
   /** One at a time. A save that is under way may have passed a file that changed since, so it does not stand in for this one. */
-  const saveNow = () => {
-    const mine: Promise<void> = (saving ?? Promise.resolve()).catch(() => {}).then(save).finally(() => { if (saving === mine) saving = null; });
+  const saveNow = (prune = false) => {
+    const mine: Promise<void> = (saving ?? Promise.resolve()).catch(() => {}).then(() => save(prune)).finally(() => { if (saving === mine) saving = null; });
     return saving = mine;
   };
 
@@ -129,7 +129,7 @@ export function createVault(options: VaultOptions): Vault {
         last = shown;
       }
       // Only from here on: a save before this point would put an empty box on top of the owner's files.
-      timer = setInterval(() => { if (!saving) saveNow().catch((error: Error) => log(`vault: ${error.message}`)); }, options.everyMs ?? 5 * 60_000);
+      timer = setInterval(() => { if (!saving) saveNow(true).catch((error: Error) => log(`vault: ${error.message}`)); }, options.everyMs ?? 5 * 60_000);
     },
     retoken(newToken) { token = newToken; },
     save: () => timer ? saveNow() : Promise.reject(new Error("The box is not open.")),
