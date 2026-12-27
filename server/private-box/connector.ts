@@ -45,9 +45,9 @@ export const kindOf = (error: unknown): Kind | null => error instanceof Failure 
 const report = (error: unknown) => console.error((error instanceof Error ? error.message : String(error)).replace(/\p{C}/gu, " "));
 /** Asks again for three minutes when there is no answer, so that a gap in the network does not end a long start. One
  * unanswered call can take a minute by itself. */
-async function patiently<T>(asked: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function patiently<T>(asked: () => Promise<T>, signal?: AbortSignal, again = (error: Error) => !(error instanceof Refused)): Promise<T> {
   for (const since = Date.now(); ; await pause(3_000, signal)) {
-    try { return await asked(); } catch (error) { if (error instanceof Refused || Date.now() - since > 3 * 60_000) throw error; }
+    try { return await asked(); } catch (error) { if (!again(error as Error) || Date.now() - since > 3 * 60_000) throw error; }
   }
 }
 /** Arbos lets a session live for an hour, and starting or saving a large agent can take longer. */
@@ -523,7 +523,7 @@ const fund = async (arbos: Arbos) => console.log(`Balance: $${(await arbos.balan
 async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, force: boolean, verify?: QuoteVerifier): Promise<Box | undefined> {
   const box = await arbos.box();
   if (box?.state === "running" && !force) {
-    const link = await connected(arbos, wallet, release(), box, { verify, claims: false }).catch((error: Error) => {
+    const link = await patiently(() => connected(arbos, wallet, release(), box, { verify, claims: false }), undefined, unanswered).catch((error: Error) => {
       // One that nobody opened since it started holds nothing to save.
       if (kindOf(error) === "gone") return null;
       throw new Error(`${error.message} The box was left running. --force stops it, and keeps what was saved before.`);
@@ -532,7 +532,7 @@ async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, 
     // To stop a rented machine, the box may have to sign in once more where the owner already agreed to. Nothing new is asked now.
     let saving = true;
     void answerDoor(() => saving ? link : undefined, wallet, () => pause(1_000).then(() => null));
-    const { status, body } = await ask(new URL("/.private/save", link.url), link.agent, "POST", {}, { [SESSION_HEADER]: link.session }, 60 * 60_000).finally(() => { saving = false; });
+    const { status, body } = await patiently(() => ask(new URL("/.private/save", link.url), link.agent, "POST", {}, { [SESSION_HEADER]: link.session }, 60 * 60_000), undefined, unanswered).finally(() => { saving = false; });
     link.agent.destroy();
     if (status !== 200) {
       const why = `${refusalOf(body) ?? "The box could not save the agent."} The box was left running. --force stops it, and keeps what was saved before.`;

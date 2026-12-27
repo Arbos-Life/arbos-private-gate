@@ -240,6 +240,9 @@ The gate keeps the evidence it accepted for those machines, and `GET /.private/m
 runs the same public code on it (`check` in `sealed.ts`), and gets the list of models and guest images from Chutes itself. So it asks
 Intel or Phala, Chutes and NVIDIA, who see the owner's IP address. NVIDIA also sees that machine's GPU evidence. None is told the wallet.
 
+The dialog also says what is not proved: the code of the agent and of the desktop app is not public, and the gate around the agent is
+what controls what leaves the machine.
+
 A box that no longer holds is let go of at once. A check that could not be made says so and changes nothing. A model that does
 not hold is named, and the dialog no longer says "Verified private".
 
@@ -331,7 +334,8 @@ Hippius is not private by itself: its S3 service encrypts with keys it holds. Th
 The gate serves `POST /proxy/v1/chat/completions` to the agent. For each call it does the following.
 
 1. Looks up which chute serves the model in Chutes' own catalog, read from Chutes directly. The relay has no say in it.
-   The app lists only models that some machine can prove it runs. On 2026-12-23 that was 8 of the 17 confidential ones.
+   The app lists only models that some machine can prove it runs. Chutes gives the proof
+   of a busy model about once a minute. Such a model is listed while its proof is waited for, and not used before it holds. On 2026-12-23 that was 8 of the 17 confidential ones.
 2. Asks the relay to lease one of the instances that can prove themselves, and a one-use nonce. The relay may choose
    among those.
 3. Fetches that instance's evidence from Chutes directly, and accepts its ML-KEM-768 key only when all of these hold.
@@ -368,7 +372,16 @@ the window, and learns nothing. The first time, the app says what Arbos sees and
 registered. The wallet then signs the app in at Arbos as a device of its own, and a key made from the wallet's seed
 (`chatKey`) locks the account's chat identity, so that another computer with the same wallet reads the same chats with nothing
 to type. People find each other by name, handle or full wallet address. Only encrypted chats are shown or started: no chats
-with an agent, no calls and no files. Signing out ends the device at Arbos and removes the chats' keys from the computer;
+with an agent, no calls and no files.
+
+"Safety code" in an open chat shows 60 digits for each other person, made on the computer from both people's chat
+identities (`crates/arbos-matrix/src/safety.rs` in the relay's repository). Two people who read each other the same digits,
+in person or on a call, have each other's real identity and no one stands between them. "It matches" signs that identity
+with the account's own key, so the check follows the wallet to its other computers. If the identity of a checked person
+changes, the app stops sending in every chat they are in, and says so, until the owner compares again or goes on without a
+check. Going on is for that computer alone. For now only this app shows the code: two people who both use it can compare.
+
+Signing out ends the device at Arbos and removes the chats' keys from the computer;
 turning the computer off, or quitting, leaves them. `scripts/testing/arbos-private-chats-e2e.mjs` runs all of it.
 
 Without the app, the connector is one file, `dist-server/private-box/connector.js`, run with Node 24. It needs a Bittensor hotkey file
@@ -541,8 +554,10 @@ which the connector does after each visit, leaves it. An account with an open bo
 - Arbos still sees who pays, from which address, when, and how much. Pay from a fresh wallet and connect over Tor or a
   VPN to hide that. Deposits are public on the chain.
 - In an encrypted chat Arbos sees who writes to whom, when, and how much, and never what. That a wallet address belongs to a
-  chat identity is Arbos' word: one that lied could put itself in another's place in a new chat. Compare something you both
-  know before you trust a new chat with much.
+  chat identity is Arbos' word until the two people compare the safety code: one that lied could put itself in another's
+  place in a chat that was not checked. The names and addresses beside a code, and beside "Checked", are still Arbos' word.
+  A check is stored at Arbos as a signature that it cannot forge but can hold back. A computer that has seen the check then
+  stops sending. A new one cannot know of it, and shows the person as not checked.
 - Whoever has the wallet's key can read the account's encrypted chats, from any computer.
 - The sites the agent visits see the box's address and what was opened.
 - A page or small app that the agent makes loads nothing from another site, so one that needs a library from a CDN must hold it.

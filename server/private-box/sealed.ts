@@ -2,6 +2,7 @@
 // and that instance, the relay included, carries only ciphertext. The wire format is Chutes' own (its MIT-licensed
 // e2ee transport): ML-KEM-768, HKDF-SHA256, ChaCha20-Poly1305 over gzipped JSON.
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, decapsulate, encapsulate, generateKeyPairSync, hkdfSync, randomBytes, type KeyObject } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { z } from "zod";
 
@@ -116,6 +117,12 @@ const provesModel = (version: string) => { const [major = 0, minor = 0] = versio
 const KEEP_MS = 60 * 60_000, AGAIN_MS = 30_000;
 const EVIDENCE_TIMEOUT_MS = 75_000;
 
+/** Chutes proves a busy model about once a minute, to everyone together, and says how long to wait. */
+class Busy extends Error {
+  readonly waitMs: number;
+  constructor(waitMs: number) { super("The proof of the model's machine was asked for too often. Try again in a minute."); this.waitMs = waitMs; }
+}
+
 /** Decides whether an instance's key may be encrypted to. Evidence comes from Chutes over its own TLS, never through the
  * relay, and one fetch covers every instance of a model. NVIDIA judges the GPUs. */
 export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "https://llm.chutes.ai", nvidia = "https://nras.attestation.nvidia.com", fetchImpl = fetch, verify = verifyQuote, now = Date.now }: { base?: string; catalog?: string; nvidia?: string; fetchImpl?: typeof fetch; verify?: QuoteVerifier; now?: () => number } = {}) {
@@ -123,6 +130,7 @@ export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "http
   const fetched = new Map<string, Promise<Fetched>>(), accepted = new Map<string, { until: number; proof: KeyProof }>();
   const read = async <T>(url: string, schema: z.ZodType<T>, init: RequestInit = {}): Promise<T> => {
     const response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(EVIDENCE_TIMEOUT_MS), ...init });
+    if (response.status === 429) throw new Busy(Math.min(Number(response.headers.get("retry-after")) || 30, 60) * 1000);
     if (!response.ok) throw new Error(`${new URL(url).hostname} answered ${response.status}.`);
     return schema.parse(await response.json());
   };
@@ -141,6 +149,13 @@ export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "http
   const known = async (chuteId: string, maxAge = KEEP_MS): Promise<Fetched> => {
     const held = await (fetched.get(chuteId) ?? ask(chuteId));
     return now() - held.at > maxAge ? ask(chuteId) : held;
+  };
+  /** As `known`, for a call that cannot do without: waits while Chutes is too busy. */
+  const patient = async (chuteId: string, maxAge?: number): Promise<Fetched> => {
+    for (let tries = 3; ; tries--) try { return await known(chuteId, maxAge); } catch (error) {
+      if (!(error instanceof Busy) || tries === 1) throw error;
+      await delay(error.waitMs);
+    }
   };
   /** Resolves when NVIDIA says these are `count` confidential GPUs of its own that signed `nonce`. The answer's
    * signatures are not checked again: it comes from NVIDIA itself, over its TLS. */
@@ -168,7 +183,12 @@ export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "http
      * itself, because whoever answers this decides which model a name stands for. */
     async models(): Promise<{ id: string; chuteId: string }[]> {
       const listed = await catalogued();
-      const proved = await Promise.all(listed.map(({ chuteId }) => known(chuteId).then(({ evidence }) => evidence.length > 0, () => null)));
+      const proved = await Promise.all(listed.map(({ chuteId }) => known(chuteId).then(({ evidence }) => evidence.length > 0, (error: unknown) => {
+        if (!(error instanceof Busy)) return null;
+        // Listed without its proof, so that a box starts on it at once. It is fetched meanwhile, and no call is made before it holds.
+        void patient(chuteId).catch(() => {});
+        return true;
+      })));
       // One whose proof could not be asked for stays if it had one: the agent moves chats off a model that is gone, for good.
       const kept = listed.filter(({ chuteId }, i) => proved[i] ?? last.has(chuteId));
       if (!kept.length && proved.includes(null)) throw new Error("Chutes gives no proof of any model.");
@@ -176,12 +196,12 @@ export function createKeyCheck({ base = "https://api.chutes.ai", catalog = "http
       return kept;
     },
     /** The machines that can prove they run this model. `again` asks anew, for when none of those last known is up. */
-    machines: async (chuteId: string, again = false): Promise<string[]> => (await known(chuteId, again ? AGAIN_MS : KEEP_MS)).evidence.map(({ instance_id }) => instance_id),
+    machines: async (chuteId: string, again = false): Promise<string[]> => (await patient(chuteId, again ? AGAIN_MS : KEEP_MS)).evidence.map(({ instance_id }) => instance_id),
     /** Resolves with what proved the key, once it did. */
     async accept(chuteId: string, instanceId: string, publicKey: string): Promise<KeyProof> {
       const id = `${chuteId}\n${instanceId}\n${publicKey}`, before = accepted.get(id);
       if (before && before.until > now()) return before.proof;
-      const { at, nonce, rows, evidence: all } = await known(chuteId), evidence = all.find((entry) => entry.instance_id === instanceId);
+      const { at, nonce, rows, evidence: all } = await patient(chuteId), evidence = all.find((entry) => entry.instance_id === instanceId);
       if (!evidence) throw new Error("Chutes has no proof for this machine.");
       const proof = { chute_id: chuteId, nonce, public_key: publicKey, evidence };
       await holds(proof, rows);
