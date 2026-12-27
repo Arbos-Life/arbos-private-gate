@@ -308,9 +308,9 @@ export function createGate(options: GateOptions) {
       mkdirSync(dirname(options.agentEnvFile), { recursive: true });
       writeFileSync(`${options.agentEnvFile}.new`, `ARBOS_BOX_TOKEN=${boxToken}\nARBOS_USER_ID=${owner}\nARBOS_PRIVATE_SPACE=${space}\n`, { mode: 0o600 });
       renameSync(`${options.agentEnvFile}.new`, options.agentEnvFile);
-      for (let waited = 0; !await healthy(); waited++) {
-        if (waited >= 180) throw new Error("The agent did not start.");
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      for (const since = Date.now(); !await healthy();) {
+        if (Date.now() - since > 180_000) throw new Error("The agent did not start.");
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
       state = "open";
     } catch (error) {
@@ -437,6 +437,8 @@ export function createGate(options: GateOptions) {
   inner.maxConnections = 200;
   bounded(inner);
   return { outer, inner, spkiHash: tls.spkiHash, state: () => state,
+    /** Asks for the models before there is an owner to wait for them. The list is the same for everyone. */
+    prepare: () => { readModels().catch(() => {}); },
     /** For the door, which asks the owner first. */
     find: async (query: string): Promise<Found[]> => (await askRelay("/private/search", foundSchema, { query })).results.map(({ snippet, ...one }) => ({ ...one, text: snippet })) };
 }

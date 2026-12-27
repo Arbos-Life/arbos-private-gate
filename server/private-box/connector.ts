@@ -100,7 +100,8 @@ export async function signIn(relay: string, wallet: Wallet) {
     /** The same `id` never makes a second box, so a lost answer is asked for again. */
     create: (id: string) => authed("POST", "/private/boxes", boxSchema, { request_id: id, owner: wallet.address }),
     token: async (id: string) => (await authed("POST", `/private/boxes/${id}/token`, z.object({ token: z.string() }))).token,
-    close: (id: string) => authed("DELETE", `/private/boxes/${id}`, z.null()),
+    /** With `saved`, the box has nothing more to write, and the next one need not wait until it is gone. */
+    close: (id: string, saved = false) => authed("DELETE", `/private/boxes/${id}${saved ? "?saved=true" : ""}`, z.null()),
     erase: () => authed("DELETE", "/private/vault", z.null()),
     signOut: () => authed("POST", "/auth/logout", z.unknown()).catch(() => {}),
   };
@@ -440,7 +441,7 @@ interface Opening { recalls?: ((savedAt: number) => Promise<boolean>) | undefine
 
 async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box: Box, { acceptOlder = false, recalls, claims, verify, signal }: Opening = {}): Promise<BoxLink> {
   const url = box.url!, link = { url, ...await openBox(url, wallet, () => arbos.token(box.id), release, verify, (inside) => acceptOlder ? 0 : lastSaved(inside).read(), claims) }, seen = lastSaved(wallet.in(link.space));
-  for (let since = Date.now(); ; await pause(1_000, signal)) {
+  for (let since = Date.now(); ; await pause(500, signal)) {
     const { state, error, saved_at } = await patiently(() => boxStatus(link), signal);
     if (state === "open") {
       if (acceptOlder) seen.forget();
@@ -466,7 +467,7 @@ async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box:
 
 /** A machine runs before its gate does: it still has to fetch the image. Any answer over TLS ends the wait; whether the
  * gate can be trusted is asked after. */
-export async function answers(url: string, waitMs = 15 * 60_000, everyMs = 5_000, signal?: AbortSignal): Promise<void> {
+export async function answers(url: string, waitMs = 15 * 60_000, everyMs = 1_000, signal?: AbortSignal): Promise<void> {
   const agent = new Agent({ rejectUnauthorized: false });
   try {
     for (const since = Date.now(); ; await pause(everyMs, signal)) {
@@ -478,7 +479,7 @@ export async function answers(url: string, waitMs = 15 * 60_000, everyMs = 5_000
 
 /** The account's one box, once one that is being shut down is gone: until then it may still save, and no other can start. */
 async function settled(arbos: Arbos, signal?: AbortSignal): Promise<Box | undefined> {
-  for (const since = Date.now(); ; await pause(3_000, signal)) {
+  for (const since = Date.now(); ; await pause(1_000, signal)) {
     const box = await patiently(arbos.box, signal);
     if (box?.state !== "closing") return box;
     if (Date.now() - since > 10 * 60_000) throw new Error("The last box is still shutting down. Try again in a few minutes.");
@@ -505,7 +506,7 @@ export async function started(arbos: Arbos, wallet: Wallet, release: BoxRelease,
     for (const since = Date.now(); box?.state !== "running" || !box.url; box = await patiently(arbos.box, signal)) {
       if (!box) throw new Error("The box did not start.");
       if (Date.now() - since > 15 * 60_000) throw new Error("The box is taking too long to start.");
-      await pause(3_000, signal);
+      await pause(1_000, signal);
     }
     await answers(box.url, undefined, undefined, signal);
     return await connected(arbos, wallet, release, box, { ...opening, claims: create });
@@ -527,7 +528,7 @@ async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, 
       if (kindOf(error) === "gone") return null;
       throw new Error(`${error.message} The box was left running. --force stops it, and keeps what was saved before.`);
     });
-    if (!link) { await patiently(() => arbos.close(box.id)); return box; }
+    if (!link) { await patiently(() => arbos.close(box.id, true)); return box; }
     // To stop a rented machine, the box may have to sign in once more where the owner already agreed to. Nothing new is asked now.
     let saving = true;
     void answerDoor(() => saving ? link : undefined, wallet, () => pause(1_000).then(() => null));
@@ -539,7 +540,7 @@ async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, 
     }
     lastSaved(wallet.in(link.space)).write(z.object({ saved_at: z.number().nullable() }).parse(body).saved_at);
   }
-  if (box) await patiently(() => arbos.close(box.id));
+  if (box) await patiently(() => arbos.close(box.id, box.state === "running" && !force));
   return box;
 }
 

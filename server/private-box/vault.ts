@@ -75,7 +75,7 @@ interface Snapshot { id: string; at: number }
 export function createVault(options: VaultOptions): Vault {
   const { home, data } = options, log = options.log ?? console.log;
   const stage = join(data, STAGE);
-  let store = "", token = "", key = "", last: Snapshot | null = null, base: number | null = null, timer: NodeJS.Timeout | undefined, saves = 0, saving: Promise<void> | null = null;
+  let store = "", token = "", key = "", last: Snapshot | null = null, base: number | null = null, timer: NodeJS.Timeout | undefined, saves = 0, saving: Promise<void> | null = null, locked = false;
   const own = new Set<number>();
 
   /** As the folder's owner, so that what is put back is the agent's own again and this root process never opens its files. */
@@ -97,13 +97,15 @@ export function createVault(options: VaultOptions): Vault {
     if (code !== 0 && code !== also) throw new Error(what);
     return out;
   };
-  /** The newest snapshot the store shows. */
-  const newest = async (): Promise<Snapshot | null> => {
-    const kept = JSON.parse(await must("The box could not read its storage.", restic("snapshots", "--latest", "1", "--host", "box", "--json"))) as { id: string; time: string }[] | null;
+  // What only reads takes no lock: there is only ever one box a wallet, and a lock is five more trips to Arbos.
+  const listing = () => restic("snapshots", "--no-lock", "--latest", "1", "--host", "box", "--json");
+  const newestOf = (listed: string): Snapshot | null => {
+    const kept = JSON.parse(listed) as { id: string; time: string }[] | null;
     return (kept ?? []).map(({ id, time }) => ({ id, at: Date.parse(time) })).sort((a, b) => b.at - a.at)[0] ?? null;
   };
 
   const save = async (prune: boolean) => {
+    if (locked) locked = (await restic("unlock", "--remove-all")).code !== 0;
     // A live database is copied by SQLite itself, and its live files are left out: read while it is written to, a copy
     // of them may not open. A database that could not be staged goes as it is, rather than not at all.
     const staged = existsSync(data) ? (await run(process.execPath, [options.snapshot, data])).out.split("\n").filter((name) => DATABASES.includes(name)) : [];
@@ -113,7 +115,7 @@ export function createVault(options: VaultOptions): Vault {
     // The last filling is replaced, so it does not count: after a save that failed it would, and show that one's size.
     const filling = join(home, PADDING), added = Number(/"data_added_packed":(\d{1,15})\b/.exec(await backup("--dry-run", "--exclude", filling))?.[1] ?? 0);
     await run("sh", ["-c", 'head -c "$1" /dev/urandom > "$2" || { rm -f "$2"; exit 1; }', "sh", String(padding(added)), filling]);
-    const made = /"snapshot_id":"([0-9a-f]{8,64})"/.exec(await backup())?.[1], shown = await newest();
+    const made = /"snapshot_id":"([0-9a-f]{8,64})"/.exec(await backup())?.[1], shown = newestOf(await must("The box could not read its storage.", listing()));
     // A store that does not show the snapshot that restic made has lost it, or holds it back.
     if (!made || !shown?.id.startsWith(made) || shown.at < (last?.at ?? 0)) throw new Error("The box saved its files, but its storage does not show them.");
     last = shown;
@@ -132,19 +134,17 @@ export function createVault(options: VaultOptions): Vault {
       store = STORES[space]; token = newToken; key = newKey;
       // Already open, and only what came after it failed: the box's own files are the newest there are.
       if (timer) return;
-      const { code } = await restic("cat", "config");
+      const { code, out } = await listing();
       if (code === NO_REPOSITORY && savedAt) throw new Error(ROLLED_BACK);
       if (code === NO_REPOSITORY) await must("The box could not make its storage. If you have nothing saved in either of your spaces, `arbos-private down --erase` clears what is in the way.", restic("init"));
       else if (code === WRONG_KEY) throw new Error("This account's saved files belong to another wallet. Open the box with that one.");
       else if (code !== 0) throw new Error("The box could not open its storage.");
-      // A box that crashed left its lock behind, and there is only ever one box a wallet.
-      await restic("unlock", "--remove-all");
-      const shown = await newest();
+      const shown = code === 0 ? newestOf(out) : null;
       if ((shown?.at ?? 0) < savedAt) throw new Error(ROLLED_BACK);
       if (shown && !savedAt) await asks(shown.at);
       if (shown) {
         // By its id: asked for "the latest", the store could show another one than it just did.
-        await must("The box could not put its files back.", restic("restore", shown.id, "--target", "/"));
+        await must("The box could not put its files back.", restic("restore", shown.id, "--no-lock", "--target", "/"));
         for (const name of existsSync(stage) ? readdirSync(stage) : []) {
           if (!DATABASES.includes(name)) continue;
           for (const sidecar of ["-wal", "-shm"]) rmSync(join(data, name + sidecar), { force: true });
@@ -153,6 +153,8 @@ export function createVault(options: VaultOptions): Vault {
         last = shown;
       }
       base = shown?.at ?? 0;
+      // A box that crashed left its lock behind. The first save removes it, so that the owner does not wait for that here.
+      locked = code === 0;
       // Only from here on: a save before this point would put an empty box on top of the owner's files.
       timer = setInterval(() => { if (!saving) saveNow(true).catch((error: Error) => log(`vault: ${error.message}`)); }, options.everyMs ?? 5 * 60_000);
     },

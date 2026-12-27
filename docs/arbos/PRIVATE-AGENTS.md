@@ -294,7 +294,8 @@ Within one boot the gate never starts twice. A second start would not know its o
 be there for whoever signed next. If the gate stops, the box stays shut until the machine restarts.
 
 What survives is the snapshot. The gate runs restic over the agent's `/work`, every five minutes and
-once more before `down` stops it. A machine stopped any other way may be cut off during its last save.
+once more before `down` stops it. What the agent still writes while that save is made is not kept. A machine stopped any
+other way may be cut off during its last save.
 
 Each of these saves is made whether or not anything changed, and random bytes fill it up to 1, 4, 16 or 64 MB, or to a
 multiple of 64 MB. So the relay and Hippius do not learn from it when the owner works, or how much was written beyond
@@ -396,10 +397,13 @@ storage key is made from.
       `compose_file` on the machine and guest image that the file names.
    2. Its port 8080 answers once the build is done. Download `/proof.json` and `/image.tar`, and stop the machine.
    3. Push the archive to a public registry unchanged, for example with `skopeo copy --preserve-digests`. Publish the proof.
-3. Build the agent's image for amd64 with `deploy/arbos-box/build.sh`, and push it to the private registry. Its digest is
-   the one the registry shows after the push.
-4. Compute MRTD and RTMR0-2 with `dstack-mr` for `MACHINE` in `release.ts`. Compare them with the first box started. Write
-   them to a file as a list of `{mrtd, rtmr0, rtmr1, rtmr2}`.
+3. Build the agent's image for amd64 with `PRIVATE=1 deploy/arbos-box/build.sh <tag>`, which leaves out the desktop,
+   Tailscale, Claude Code and Codex: a private box uses none of them, and downloads the whole image at each start. Push it
+   to the private registry with zstd layers, for example with `docker buildx build --output
+   type=image,name=<name>,push=true,compression=zstd,force-compression=true` of a one-line Dockerfile, `FROM <tag>`. Its
+   digest is the one the registry shows after the push.
+4. Compute MRTD and RTMR0-2 with `dstack-mr` for `MACHINE` in `release.ts` ("Checking a release yourself", step 2).
+   Compare them with a machine that Phala started. Write them to a file as a list of `{mrtd, rtmr0, rtmr1, rtmr2}`.
 5. Run `node deploy/arbos-private/release.ts <gate@sha256:…> <agent@sha256:…> <file> > private-release.json`. It pins the
    release for connectors in `server/private-box/release.json`, and prints the relay's file. Commit that `release.json`
    here, and alone on top of the built commit in the public repository. Publish the agent's image name with the proof.
@@ -436,6 +440,10 @@ source you can read, all but the inside of the agent's image.
 2. Compute the measurements with `dstack-mr`, from dstack's production guest image, for `MACHINE` in `release.ts`. The box
    and the builder of its gate run on the same one. Compare them with `release.json`. **Do not take them from the
    publisher.** A guest that the publisher changed could sign any claim, and only these numbers show it.
+   For `dstack-0.6.7`, build `dstack-mr-cli` from the commit that its `metadata.json` names, and run `dstack-mr measure
+   --cpu 2 --memory 4G --qemu-version 8.2.2 --hotplug-off false --json metadata.json`. The last two options are how Phala's
+   machines ran on 2026-12-25. dstack's release page shows another MRTD, that of the same firmware loaded in one pass.
+   A host with another QEMU can give another RTMR0. The connector then refuses the box until a release lists that one too.
 3. Check out the public repository and run `pnpm install --frozen-lockfile`. Then run `node deploy/arbos-private/build.ts
    check <https git url> <commit> <gate@sha256:…> <agent@sha256:…> <proof.json> <your measurements>`. It passes only when
    that guest ran exactly this builder on that commit, the result was that gate, `release.json` pins a box of it beside

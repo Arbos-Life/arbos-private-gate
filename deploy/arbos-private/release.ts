@@ -46,7 +46,7 @@ unset ${LOGIN.join(" ")}
 // waits for that file, which the gate writes once the owner has opened the box and their files are back.
 // The door reads what the agent sends to the web, so the agent's programs have to take the door's certificate. A port
 // the owner allowed, which is not the web, still shows its own.
-const START = "until [ -s /run/arbos/box.env ]; do sleep 1; done; cat /run/arbos/door.crt >> /etc/ssl/certs/ca-certificates.crt; set -a; . /run/arbos/box.env; set +a; exec setpriv --reuid=arbos --regid=arbos --init-groups --no-new-privs node dist-server/server-launcher.js";
+const START = "until [ -s /run/arbos/box.env ]; do sleep 0.2; done; cat /run/arbos/door.crt >> /etc/ssl/certs/ca-certificates.crt; set -a; . /run/arbos/box.env; set +a; exec setpriv --reuid=arbos --regid=arbos --init-groups --no-new-privs node dist-server/server-launcher.js";
 
 /** A script as a compose file must hold it: Compose reads a single `$` as a variable of its own. */
 export const inCompose = (script: string) => script.replaceAll("$", () => "$$");

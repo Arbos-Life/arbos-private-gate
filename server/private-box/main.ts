@@ -37,6 +37,9 @@ const gate = createGate({ relay, agent: "http://agent:8799", agentEnvFile: "/run
 gate.inner.listen(7700);
 door.server.listen(7701);
 gate.outer.listen(8443, () => console.log("gate: waiting for the owner"));
+gate.prepare();
+// The box may wait for hours for its owner.
+const waiting = setInterval(() => gate.state() === "locked" ? gate.prepare() : clearInterval(waiting), 5 * 60_000);
 let leaving = false;
 const leave = (code: number) => {
   if (leaving) return;
