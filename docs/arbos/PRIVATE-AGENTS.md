@@ -159,7 +159,7 @@ taken from what their servers say about themselves.
 
 ## Two images
 
-The machine measures its compose, which names both images by digest. Neither can be swapped, by the host or by Arbos,
+The machine measures its compose, which names every image by digest. None can be swapped, by the host or by Arbos,
 without the owner's app refusing the box. What an outsider can learn about the two is not the same.
 
 - **The gate** proves the box, holds the owner's keys, encrypts the snapshots and seals the model calls. Its image holds
@@ -171,6 +171,18 @@ without the owner's app refusing the box. What an outsider can learn about the t
 
 So a private box keeps your agent from its host, the relay, the storage and the model's host, and it keeps the agent's own
 program from sending your files away unseen. It does not show you what that program does inside the box.
+
+### How the agent's image arrives
+
+A box downloads its images at every start, and its host may be slow: Phala limits its machines to 10 megabits a second. So
+`deploy/arbos-box/Dockerfile.pieces` cuts the agent's image into three. The box opens with the first, which holds the
+server, the agent's engine, Git, Python and the small tools. The browser comes next, then the compilers, ffmpeg and the
+rest of the tools. The start script copies each into the running container, and restarts nothing. After the last one the
+container holds the same programs as the uncut image.
+
+The measured start script names both later pieces by digest, so the proof covers them as it covers the first. The gate and
+its door have no part in this, and hold the agent in as strictly before a piece arrives as after. Until then the agent knows
+what is missing, its browser says that it is on its way, and the app shows one line (`server/arbos/arriving.ts`).
 
 ### What the owner can see of the skills
 
@@ -411,13 +423,13 @@ storage key is made from.
    2. Its port 8080 answers once the build is done. Download `/proof.json` and `/image.tar`, and stop the machine.
    3. Push the archive to a public registry unchanged, for example with `skopeo copy --preserve-digests`. Publish the proof.
 3. Build the agent's image for amd64 with `PRIVATE=1 deploy/arbos-box/build.sh <tag>`, which leaves out the desktop,
-   Tailscale, Claude Code and Codex: a private box uses none of them, and downloads the whole image at each start. Push it
-   to the private registry with zstd layers, for example with `docker buildx build --output
-   type=image,name=<name>,push=true,compression=zstd,force-compression=true` of a one-line Dockerfile, `FROM <tag>`. Its
-   digest is the one the registry shows after the push.
+   Tailscale, Claude Code and Codex: a private box uses none of them, and downloads the image at each start. The script also
+   cuts it into `<tag>-first`, `<tag>-browser` and `<tag>-tools`. Push these three to the private registry with
+   `docker push`. The digests are the ones that it prints.
 4. Compute MRTD and RTMR0-2 with `dstack-mr` for `MACHINE` in `release.ts` ("Checking a release yourself", step 2).
    Compare them with a machine that Phala started. Write them to a file as a list of `{mrtd, rtmr0, rtmr1, rtmr2}`.
-5. Run `node deploy/arbos-private/release.ts <gate@sha256:…> <agent@sha256:…> <file> > private-release.json`. It pins the
+5. Run `node deploy/arbos-private/release.ts <gate@sha256:…> <first@sha256:…> <browser@sha256:…> <tools@sha256:…> <file> >
+   private-release.json`. It pins the
    release for connectors in `server/private-box/release.json`, and prints the relay's file. Commit that `release.json`
    here, and alone on top of the built commit in the public repository. Publish the agent's image name with the proof.
 6. Give the relay that file (`ARBOS_PRIVATE_RELEASE`), `PHALA_CLOUD_API_KEY` and `ARBOS_PRIVATE_REGISTRY_LOGIN`
@@ -458,9 +470,9 @@ source you can read, all but the inside of the agent's image.
    machines ran on 2026-12-25. dstack's release page shows another MRTD, that of the same firmware loaded in one pass.
    A host with another QEMU can give another RTMR0. The connector then refuses the box until a release lists that one too.
 3. Check out the public repository and run `pnpm install --frozen-lockfile`. Then run `node deploy/arbos-private/build.ts
-   check <https git url> <commit> <gate@sha256:…> <agent@sha256:…> <proof.json> <your measurements>`. It passes only when
-   that guest ran exactly this builder on that commit, the result was that gate, `release.json` pins a box of it beside
-   that agent, and the source you checked out differs from that commit in `release.json` alone.
+   check <https git url> <commit> <gate@sha256:…> <first@sha256:…> <browser@sha256:…> <tools@sha256:…> <proof.json> <your
+   measurements>`. It passes only when that guest ran exactly this builder on that commit, the result was that gate,
+   `release.json` pins a box of it beside those three parts of the agent, and the source you checked out differs from that commit in `release.json` alone.
 4. Run `node deploy/arbos-private/bundle.mjs`, and compare the SHA-256 of `dist-server/private-box/connector.js` with the
    connector you were given. The same source gives the same file.
 

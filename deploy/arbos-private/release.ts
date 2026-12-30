@@ -1,6 +1,6 @@
-// Turns the gate's and the agent's images into a release: the compose a private box is measured by, and its hash.
+// Turns the gate's image and the agent's three into a release: the compose a private box is measured by, and its hash.
 //
-//   node deploy/arbos-private/release.ts <gate@sha256:…> <agent@sha256:…> <measurements.json> > private-release.json
+//   node deploy/arbos-private/release.ts <gate@sha256:…> <agent@sha256:…> <browser@sha256:…> <tools@sha256:…> <measurements.json> > private-release.json
 //
 // Writes server/private-box/release.json, which connectors trust, and prints the file the relay reads
 // (ARBOS_PRIVATE_RELEASE). docs/arbos/PRIVATE-AGENTS.md says where the measurements come from.
@@ -42,6 +42,25 @@ printf %s "$DSTACK_DOCKER_PASSWORD" | docker login --username="$DSTACK_DOCKER_US
 unset ${LOGIN.join(" ")}
 `;
 
+// The box opens with what a first chat needs. The rest of the agent's image is still being downloaded then, and goes into the
+// running container piece by piece, so nothing restarts under a chat. Each piece is named by its digest, here in the measured
+// script. A piece that fails is taken from the start again: copying a file twice changes nothing. The agent cannot lead the
+// copy astray, because it runs without root and the pieces hold no folder that it may write to
+// (deploy/arbos-box/Dockerfile.pieces). The gate has no part in this, and is as strict before as after.
+const REST = (pieces: Record<string, string>) => `(
+set -o pipefail
+until agent="$(docker ps -q --filter label=com.docker.compose.service=agent)" && [ "$agent" ]; do sleep 1; done
+bring() {
+  docker pull -q "$2" || return
+  docker rm -f arbos-piece
+  docker create --name arbos-piece "$2" none && docker cp arbos-piece:/rest/. - | docker cp - "$agent:/" || return
+  docker exec -u 0 "$agent" rm -f "/usr/local/share/arbos/arriving/$1" || return
+  docker rm arbos-piece; docker rmi "$2"; true
+}
+${Object.entries(pieces).map(([name, image]) => `until bring ${name} '${image}'; do sleep 5; done`).join("\n")}
+) > /dev/null 2>&1 &
+`;
+
 // The agent runs as its own user with no way back to root, so it reads neither the start file nor the gate's memory. It
 // waits for that file, which the gate writes once the owner has opened the box and their files are back.
 // The door reads what the agent sends to the web, so the agent's programs have to take the door's certificate. A port
@@ -62,7 +81,7 @@ const DOOR = { HTTPS_PROXY: "http://gate:7701", HTTP_PROXY: "http://gate:7701", 
   PIP_DEFAULT_TIMEOUT: "600", UV_HTTP_TIMEOUT: "600" };
 
 /** Each by its digest. The gate's source is public, and so is its image. The agent's are not. */
-export interface Images { gate: string; agent: string }
+export interface Images { gate: string; agent: string; browser: string; tools: string }
 
 /** Only the gate has dstack.sock: whoever reaches it can speak for the box. The gate never starts twice in one boot,
  * because a second start would have no owner beside the first owner's files. */
@@ -116,14 +135,14 @@ export const measuredHash = (compose: { [key: string]: Json }, port: number) => 
 
 export function boxCompose(images: Images, relay: string) {
   // With its registry spelled out, as Docker reads it: a first part with a dot. The name goes into a root script.
-  const registry = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/[\w./-]+@sha256:[0-9a-f]{64}$/.exec(images.agent)?.[1];
-  if (!registry || !/^[\w./:-]+@sha256:[0-9a-f]{64}$/.test(images.gate)) throw new Error("Name both images by their digests, and the agent's with its registry: a tag can be moved to another image.");
-  return { ...SETTINGS, name: "arbos-private-box", docker_compose_file: containers(images, relay), pre_launch_script: PREPARE + login(registry), allowed_envs: LOGIN };
+  const [registry, ...others] = [images.agent, images.browser, images.tools].map((image) => /^([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/[\w./-]+@sha256:[0-9a-f]{64}$/.exec(image)?.[1]);
+  if (!registry || others.some((other) => other !== registry) || !/^[\w./:-]+@sha256:[0-9a-f]{64}$/.test(images.gate)) throw new Error("Name each image by its digest, and the agent's three with their one registry: a tag can be moved to another image.");
+  return { ...SETTINGS, name: "arbos-private-box", docker_compose_file: containers(images, relay), pre_launch_script: PREPARE + login(registry) + REST({ browser: images.browser, tools: images.tools }), allowed_envs: LOGIN };
 }
 
 if (import.meta.main) {
-  const [gate = "", agent = "", measurements = ""] = process.argv.slice(2);
-  const compose = boxCompose({ gate, agent }, RELAY), guests = JSON.parse(readFileSync(measurements, "utf8")) as unknown;
+  const [gate = "", agent = "", browser = "", tools = "", measurements = ""] = process.argv.slice(2);
+  const compose = boxCompose({ gate, agent, browser, tools }, RELAY), guests = JSON.parse(readFileSync(measurements, "utf8")) as unknown;
   const release = pinnedRelease({ compose_hash: measuredHash(compose, 8443), guests });
   writeFileSync(new URL("../../server/private-box/release.json", import.meta.url), `${JSON.stringify(release, null, 2)}\n`);
   console.log(JSON.stringify({ compose_file: compose, compose_hash: release.compose_hash, instance_type: MACHINE.instance_type, os_image: MACHINE.os_image, disk_gb: MACHINE.disk_gb, usd_per_hour_micros: 150_000 }, null, 2));

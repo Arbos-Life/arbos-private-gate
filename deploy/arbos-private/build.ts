@@ -2,9 +2,9 @@
 // whoever publishes the image, and the image need not come out the same twice (docs/arbos/PRIVATE-AGENTS.md).
 //
 //   node deploy/arbos-private/build.ts compose <https git url> <commit> > builder.json
-//   node deploy/arbos-private/build.ts check   <https git url> <commit> <gate@sha256:…> <agent@sha256:…> <proof.json> <measurements.json>
+//   node deploy/arbos-private/build.ts check   <https git url> <commit> <gate@sha256:…> <agent@sha256:…> <browser@sha256:…> <tools@sha256:…> <proof.json> <measurements.json>
 //
-// The source is the public tree that export.ts writes. Of the agent's image, `check` proves only that the release names it.
+// The source is the public tree that export.ts writes. Of the agent's three images, `check` proves only that the release names them.
 //
 // `measurements.json` lists the {mrtd, rtmr0, rtmr1, rtmr2} of MACHINE. Whoever checks must compute them with dstack-mr:
 // measurements taken from the publisher would let the publisher run a guest that signs anything.
@@ -67,7 +67,7 @@ export function builderCompose(source: string, commit: string) {
   }) };
 }
 
-/** Resolves only when a genuine TDX machine built the gate's image from `commit`, and `release` is a box of these two images. */
+/** Resolves only when a genuine TDX machine built the gate's image from `commit`, and `release` is a box of these images. */
 export async function checkBuild(claim: { source: string; commit: string; images: Images; proof: BoxEvidence; guests: unknown; release: unknown }, verify?: QuoteVerifier): Promise<void> {
   const release = measuredHash(boxCompose(claim.images, RELAY), 8443), digest = claim.images.gate.split("@")[1]!;
   await verifyProgram(claim.proof, imageReportData(digest), pinnedRelease({ compose_hash: measuredHash(builderCompose(claim.source, claim.commit), 8080), guests: claim.guests }), verify);
@@ -86,12 +86,12 @@ export function checkSource(root: string, commit: string): void {
 }
 
 if (import.meta.main) {
-  const [command, source = "", commit = "", gate = "", agent = "", proof = "", guests = ""] = process.argv.slice(2);
+  const [command, source = "", commit = "", gate = "", agent = "", browser = "", tools = "", proof = "", guests = ""] = process.argv.slice(2);
   const json = (path: string | URL) => JSON.parse(readFileSync(path, "utf8")) as unknown;
   if (command === "compose") console.log(JSON.stringify({ compose_file: builderCompose(source, commit), ...MACHINE }, null, 2));
   else if (command === "check") {
     checkSource(fileURLToPath(new URL("../../", import.meta.url)), commit);
-    await checkBuild({ source, commit, images: { gate, agent }, proof: boxEvidenceSchema.parse(json(proof)), guests: json(guests), release: json(new URL("../../server/private-box/release.json", import.meta.url)) });
+    await checkBuild({ source, commit, images: { gate, agent, browser, tools }, proof: boxEvidenceSchema.parse(json(proof)), guests: json(guests), release: json(new URL("../../server/private-box/release.json", import.meta.url)) });
     console.log(`${gate} was built from this source, and this source pins a box of it and ${agent}. This holds if you computed ${guests} yourself, for ${MACHINE.os_image} on ${MACHINE.instance_type}. Nothing here says what is inside the agent's image.`);
   } else throw new Error("Use `compose` or `check`.");
 }
