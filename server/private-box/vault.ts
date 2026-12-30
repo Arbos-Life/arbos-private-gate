@@ -11,6 +11,8 @@ export const DATABASES = ["messages.db", "runtime.db", "bursts.db"];
 export const STAGE = "backup-stage";
 /** The random bytes that fill up a save, at the top of the folder that is kept. */
 export const PADDING = ".save-padding";
+/** Where the files wait until it is known that they are the newest. */
+const ARRIVING = ".arriving";
 /** What says that the agent's server is running, and on which machine. Put back on the next one, it would keep the server
  * there from starting, as if two ran on the same files. */
 const RUNNING = ["openmausbot-server.lease", ".openmausbot-server-child"];
@@ -74,14 +76,14 @@ interface Snapshot { id: string; at: number }
 
 export function createVault(options: VaultOptions): Vault {
   const { home, data } = options, log = options.log ?? console.log;
-  const stage = join(data, STAGE);
+  const stage = join(data, STAGE), arriving = join(home, ARRIVING);
   let store = "", token = "", key = "", last: Snapshot | null = null, base: number | null = null, timer: NodeJS.Timeout | undefined, saves = 0, saving: Promise<void> | null = null, locked = false;
   const own = new Set<number>();
 
   /** As the folder's owner, so that what is put back is the agent's own again and this root process never opens its files. */
   const run = (command: string, args: string[], env: NodeJS.ProcessEnv = {}) => new Promise<{ code: number | null; out: string }>((resolve, reject) => {
     const { uid, gid } = lstatSync(home);
-    const child = spawn(command, args, { ...(process.getuid?.() === 0 ? { uid, gid } : {}), stdio: ["ignore", "pipe", "pipe"], timeout: RUN_MS, windowsHide: true, env: { PATH: process.env.PATH, HOME: "/tmp", ...env } });
+    const child = spawn(command, args, { ...(process.getuid?.() === 0 ? { uid, gid } : {}), stdio: ["ignore", "pipe", "pipe"], timeout: RUN_MS, windowsHide: true, env: { PATH: process.env.PATH, HOME: "/tmp", TZ: "UTC", ...env } });
     let out = "", err = "";
     child.stdout.on("data", (chunk) => { out = (out + chunk).slice(-1024 * 1024); });
     child.stderr.on("data", (chunk) => { err = (err + chunk).slice(-4_000); });
@@ -102,6 +104,13 @@ export function createVault(options: VaultOptions): Vault {
   const newestOf = (listed: string): Snapshot | null => {
     const kept = JSON.parse(listed) as { id: string; time: string }[] | null;
     return (kept ?? []).map(({ id, time }) => ({ id, at: Date.parse(time) })).sort((a, b) => b.at - a.at)[0] ?? null;
+  };
+
+  /** What `restore` says it put back. */
+  const restoredFrom = (said: string): Snapshot => {
+    const [, id, day, time] = /^restoring snapshot ([0-9a-f]{8,64}) of .* at (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d(?:\.\d{1,9})?) \+0000 UTC /m.exec(said) ?? [];
+    if (!id) throw new Error("The box could not tell which files it put back.");
+    return { id, at: Date.parse(`${day}T${time}Z`) };
   };
 
   const save = async (prune: boolean) => {
@@ -134,17 +143,24 @@ export function createVault(options: VaultOptions): Vault {
       store = STORES[space]; token = newToken; key = newKey;
       // Already open, and only what came after it failed: the box's own files are the newest there are.
       if (timer) return;
-      const { code, out } = await listing();
+      // Into a folder of its own, by one restic that also says which snapshot it is. A list first, and then a restic of its own
+      // for the files, would open the store twice, and that is most of what an owner waits for here.
+      rmSync(arriving, { recursive: true, force: true });
+      const { code, out } = await restic("restore", `latest:${home}`, "--no-lock", "--host", "box", "--target", arriving);
       if (code === NO_REPOSITORY && savedAt) throw new Error(ROLLED_BACK);
       if (code === NO_REPOSITORY) await must("The box could not make its storage. If you have nothing saved in either of your spaces, `arbos-private down --erase` clears what is in the way.", restic("init"));
       else if (code === WRONG_KEY) throw new Error("This account's saved files belong to another wallet. Open the box with that one.");
-      else if (code !== 0) throw new Error("The box could not open its storage.");
-      const shown = code === 0 ? newestOf(out) : null;
+      // It fails in the same way for a store with nothing in it, which only the list can tell from files that did not come.
+      else if (code !== 0 && newestOf(await must("The box could not open its storage.", listing()))) throw new Error("The box could not put its files back.");
+      const shown = code === 0 ? restoredFrom(out) : null;
       if ((shown?.at ?? 0) < savedAt) throw new Error(ROLLED_BACK);
       if (shown && !savedAt) await asks(shown.at);
       if (shown) {
-        // By its id: asked for "the latest", the store could show another one than it just did.
-        await must("The box could not put its files back.", restic("restore", shown.id, "--no-lock", "--target", "/"));
+        for (const name of readdirSync(arriving)) {
+          rmSync(join(home, name), { recursive: true, force: true });
+          renameSync(join(arriving, name), join(home, name));
+        }
+        rmSync(arriving, { recursive: true });
         for (const name of existsSync(stage) ? readdirSync(stage) : []) {
           if (!DATABASES.includes(name)) continue;
           for (const sidecar of ["-wal", "-shm"]) rmSync(join(data, name + sidecar), { force: true });
@@ -154,7 +170,7 @@ export function createVault(options: VaultOptions): Vault {
       }
       base = shown?.at ?? 0;
       // A box that crashed left its lock behind. The first save removes it, so that the owner does not wait for that here.
-      locked = code === 0;
+      locked = code !== NO_REPOSITORY;
       // Only from here on: a save before this point would put an empty box on top of the owner's files.
       timer = setInterval(() => { if (!saving) saveNow(true).catch((error: Error) => log(`vault: ${error.message}`)); }, options.everyMs ?? 5 * 60_000);
     },

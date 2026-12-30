@@ -327,7 +327,8 @@ The relay could delete the newest snapshot or hold it back, so that an agent sta
 therefore remembers when the newest one it saw of each space was made (`~/.arbos-private`) and sends that as `savedAt`. The box does not
 start on anything older unless the owner says `--accept-older`, and the connector uses no box that already runs on
 something older. The box remembers what it started from and what it saved itself, and refuses a computer whose note is
-neither: by the time of its newest save alone, a box on old files looks new after five minutes. It puts back the very snapshot it compared, and reports
+neither: by the time of its newest save alone, a box on old files looks new after five minutes. The newest
+snapshot is unpacked beside the agent's folder, and moved in only once its time was compared. The box reports
 a save only when the store then shows it. A computer that never connected before has nothing to
 compare with, and sends 0.
 

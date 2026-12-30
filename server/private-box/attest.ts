@@ -1,7 +1,7 @@
 // Checks that a machine is the Intel TDX guest it says it is, and that an address is one of our own private boxes
 // (docs/arbos/PRIVATE-AGENTS.md, "What is checked"). Every failure throws, with the reason a person can act on.
 import { createHash, type X509Certificate } from "node:crypto";
-import { getCollateral, getCollateralFromPcs, PHALA_PCCS_URL, verify as verifyDcap, type Collateral, type TDReport10 } from "@phala/dcap-qvl";
+import { getCollateral, getCollateralFromPcs, PHALA_PCCS_URL, Quote, verify as verifyDcap, type Collateral, type TDReport10 } from "@phala/dcap-qvl";
 import { z } from "zod";
 
 
@@ -11,7 +11,7 @@ const measurementsSchema = z.object({ mrtd: hex(48), rtmr0: hex(48), rtmr1: hex(
 const releaseSchema = z.object({ compose_hash: hex(32), guests: z.array(measurementsSchema).min(1) }).strict();
 export type BoxRelease = z.infer<typeof releaseSchema>;
 
-export interface VerifiedGuest { mrtd: string; rtmr0: string; rtmr1: string; rtmr2: string; rtmr3: string; reportData: Buffer }
+export interface VerifiedGuest { mrtd: string; rtmr0: string; rtmr1: string; rtmr2: string; rtmr3: string; reportData: Buffer; signature: Buffer }
 export type QuoteVerifier = (quote: Buffer) => Promise<VerifiedGuest>;
 
 /** The release a build pins (release.json). */
@@ -29,7 +29,7 @@ export function guestOf(quote: Buffer, collateral: Collateral, nowSecs: number):
   const td: TDReport10 | undefined = report.asTd15Ex()?.base.base ?? report.asTd15()?.base ?? report.asTd10() ?? undefined;
   if (!td) throw new Error("The quote is not from a TDX guest.");
   const text = (value: Uint8Array) => Buffer.from(value).toString("hex");
-  return { mrtd: text(td.mrTd), rtmr0: text(td.rtMr0), rtmr1: text(td.rtMr1), rtmr2: text(td.rtMr2), rtmr3: text(td.rtMr3), reportData: Buffer.from(td.reportData) };
+  return { mrtd: text(td.mrTd), rtmr0: text(td.rtMr0), rtmr1: text(td.rtMr1), rtmr2: text(td.rtMr2), rtmr3: text(td.rtMr3), reportData: Buffer.from(td.reportData), signature: Buffer.from(Quote.parse(quote).authData.data.ecdsaSignature) };
 }
 
 /** Verifies a quote against Intel's root. Intel signs and dates the collateral, so where it is fetched from could at most
@@ -76,7 +76,7 @@ export const boxEvidenceSchema = z.object({ v: z.literal(1), quote: z.string().r
 export type BoxEvidence = z.infer<typeof boxEvidenceSchema>;
 
 /** Resolves only for a machine of this release that put `reportData` in its quote. */
-export async function verifyProgram(evidence: BoxEvidence, reportData: Buffer, release: BoxRelease, verify: QuoteVerifier = verifyQuote): Promise<void> {
+export async function verifyProgram(evidence: BoxEvidence, reportData: Buffer, release: BoxRelease, verify: QuoteVerifier = verifyQuote): Promise<VerifiedGuest> {
   const guest = await verify(Buffer.from(evidence.quote, "hex"));
   // Before the log: the guest writes that itself, so it means nothing until the guest image is known.
   if (!release.guests.some((known) => known.mrtd === guest.mrtd && known.rtmr0 === guest.rtmr0 && known.rtmr1 === guest.rtmr1 && known.rtmr2 === guest.rtmr2)) {
@@ -84,6 +84,7 @@ export async function verifyProgram(evidence: BoxEvidence, reportData: Buffer, r
   }
   if (composeHashOf(evidence.event_log, guest.rtmr3) !== release.compose_hash) throw new Error("The box does not run the program this build expects.");
   if (!guest.reportData.equals(reportData)) throw new Error("The quote is not for this connection or image.");
+  return guest;
 }
 
 /** Resolves only for a box of this release that answered `nonce` with the TLS key `spkiHash`. */

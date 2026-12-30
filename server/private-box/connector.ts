@@ -139,13 +139,13 @@ export async function attest(url: string, release: BoxRelease, verify: QuoteVeri
     if (status !== 200 || !cert) throw new Error("The box did not prove what it is.");
     const spkiHash = spkiHashOf(cert);
     const evidence = boxEvidenceSchema.parse(body);
-    await verifyBox(evidence, { nonce, spkiHash }, release, verify);
+    const { signature, mrtd } = await verifyBox(evidence, { nonce, spkiHash }, release, verify);
     if (cert.validFromDate.getTime() > Date.now()) throw new Error("This computer's clock is behind. Set it to the right time and try again.");
     // The box's own certificate is now the only authority: a connection to any other key fails before a byte is sent.
     // Said in full, because NODE_TLS_REJECT_UNAUTHORIZED=0 in the owner's shell would otherwise switch this off.
     // The TEE host's gateway finds the box by the name TLS asks for. Node would take that from the page's Host header.
     const { hostname } = new URL(url), servername = isIP(hostname) ? "" : hostname;
-    return { spkiHash, nonce, evidence, agent: new Agent({ servername, rejectUnauthorized: true, ca: cert.toString(), checkServerIdentity: () => undefined, keepAlive: true, minVersion: "TLSv1.3" }) };
+    return { spkiHash, nonce, evidence, proved: { signature: signature.toString("hex"), nonce, firmware: mrtd, program: release.compose_hash, connection: spkiHash }, agent: new Agent({ servername, rejectUnauthorized: true, ca: cert.toString(), checkServerIdentity: () => undefined, keepAlive: true, minVersion: "TLSv1.3" }) };
   } finally { first.destroy(); }
 }
 
@@ -256,15 +256,19 @@ const errorOf = (body: unknown) => z.object({ error: z.object({ type: z.string()
 const OLDER = "The box runs on files older than this computer saw saved. Stop it with `arbos-private down --force`, then `arbos-private up --accept-older` starts it from them.";
 const unanswered = (error: NodeJS.ErrnoException) => Boolean(error.code ?? (error.cause as NodeJS.ErrnoException | undefined)?.code);
 
+/** What a check of a box went by, in hex: Intel's signature under the quote, the number it had to answer, the firmware and program it runs, and
+ * the key of the connection. */
+export interface Proved { signature: string; nonce: string; firmware: string; program: string; connection: string }
+
 /** Opens an attested box: signs for this very box and request, and only then hands over the relay token and vault key.
  * `newToken` is asked last, so that a box which proves nothing costs no token. The box starts no agent on files older than `savedAt`.
  * A box that somebody opened is joined in the space it was opened for. One that nobody did becomes the wallet's space, and only
  * where the caller `claims` it: which space a box is, is for the person to choose. */
-export async function openBox(url: string, wallet: Wallet, newToken: () => Promise<string>, release: BoxRelease, verify?: QuoteVerifier, savedAt: (wallet: Wallet) => number = () => 0, claims = true): Promise<Omit<BoxLink, "url">> {
-  const { agent, spkiHash } = await proven(url, release, verify);
+export async function openBox(url: string, wallet: Wallet, newToken: (proved: Proved) => Promise<string>, release: BoxRelease, verify?: QuoteVerifier, savedAt: (wallet: Wallet) => number = () => 0, claims = true): Promise<Omit<BoxLink, "url">> {
+  const { agent, spkiHash, proved } = await proven(url, release, verify);
   const { space, ...challenge } = z.object({ nonce: z.string().regex(/^[0-9a-f]{64}$/), expires: z.number().int(), space: z.enum(SPACES).nullable() }).parse((await ask(new URL("/.private/challenge", url), agent, "POST", {})).body);
   if (!space && !claims) { agent.destroy(); throw new Failure("gone", "The private box is on, and not opened yet. `arbos-private up` opens it."); }
-  const token = await newToken(), inside = space ? wallet.in(space) : wallet;
+  const token = await newToken(proved), inside = space ? wallet.in(space) : wallet;
   const body = JSON.stringify({ token, space: inside.space, vaultKey: inside.vaultKey, savedAt: savedAt(inside) });
   const statement = openStatement({ box: spkiHash, address: wallet.address, ...challenge, body });
   const opened = await ask(new URL("/.private/open", url), agent, "POST", { address: wallet.address, statement, signature: wallet.sign(statement), body });
@@ -436,13 +440,16 @@ async function atArbos<T>(relay: string, wallet: Wallet, visit: (arbos: Arbos) =
 }
 
 /** How a box is opened. `signal` ends the wait for it. `recalls` asks the person whether what was saved at that time is the
- * last they did, which a computer that never saw this space saved cannot know. Without it no box is opened that asks. */
-interface Opening { recalls?: ((savedAt: number) => Promise<boolean>) | undefined; claims?: boolean | undefined; acceptOlder?: boolean | undefined; verify?: QuoteVerifier | undefined; keys?: ModelCheck | undefined; signal?: AbortSignal | undefined }
+ * last they did, which a computer that never saw this space saved cannot know. Without it no box is opened that asks. `passed`
+ * is told of each step once it is done: the machine answers, it proved itself with these values, the saved files are back. */
+interface Opening { passed?: ((step: "computer" | "proof" | "files", proved?: Proved) => void) | undefined; recalls?: ((savedAt: number) => Promise<boolean>) | undefined; claims?: boolean | undefined; acceptOlder?: boolean | undefined; verify?: QuoteVerifier | undefined; keys?: ModelCheck | undefined; signal?: AbortSignal | undefined }
 
-async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box: Box, { acceptOlder = false, recalls, claims, verify, signal }: Opening = {}): Promise<BoxLink> {
-  const url = box.url!, link = { url, ...await openBox(url, wallet, () => arbos.token(box.id), release, verify, (inside) => acceptOlder ? 0 : lastSaved(inside).read(), claims) }, seen = lastSaved(wallet.in(link.space));
-  for (let since = Date.now(); ; await pause(500, signal)) {
+async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box: Box, { acceptOlder = false, recalls, claims, verify, signal, passed }: Opening = {}): Promise<BoxLink> {
+  // The token is asked for once the box has proved itself, and not before.
+  const url = box.url!, link = { url, ...await openBox(url, wallet, (proved) => { passed?.("proof", proved); return arbos.token(box.id); }, release, verify, (inside) => acceptOlder ? 0 : lastSaved(inside).read(), claims) }, seen = lastSaved(wallet.in(link.space));
+  for (let since = Date.now(); ; await pause(200, signal)) {
     const { state, error, saved_at } = await patiently(() => boxStatus(link), signal);
+    if (state === "open" || state === "starting" && saved_at) passed?.("files");
     if (state === "open") {
       if (acceptOlder) seen.forget();
       // It may have been started from another computer, which could not know of the newer files.
@@ -509,6 +516,7 @@ export async function started(arbos: Arbos, wallet: Wallet, release: BoxRelease,
       await pause(1_000, signal);
     }
     await answers(box.url, undefined, undefined, signal);
+    opening.passed?.("computer");
     return await connected(arbos, wallet, release, box, { ...opening, claims: create });
   } catch (error) {
     // One this run started would go on costing. One that was there before may hold unsaved work.
@@ -616,7 +624,9 @@ async function connect({ relay, wallet, release, port, say, lost, asks, ...openi
   for (const space of SPACES) lastSaved(wallet.in(space)).read();
   try {
     await local.listen(port);
-    link = await atArbos(relay, wallet, (arbos) => started(arbos, wallet, release, opening));
+    const arbos = await signIn(relay, wallet);
+    // The person waits for the page, and not for this session to end.
+    link = await started(arbos, wallet, release, opening).finally(() => void arbos.signOut());
     const address = local.address(), { space } = link;
     void answerDoor(() => closed ? undefined : link, wallet, asks);
     watching = setInterval(() => { boxStatus(link!).then(({ saved_at }) => lastSaved(wallet.in(space)).write(saved_at)).catch(() => {}); }, 60_000);
