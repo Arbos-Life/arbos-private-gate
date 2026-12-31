@@ -1,0 +1,28 @@
+[package]
+name = "arbos-private-chats"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "The keys of a private account's encrypted chats: matrix-sdk behind JSON lines on stdin and stdout"
+
+[dependencies]
+matrix-sdk = { version = "=0.19.1", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite"] }
+matrix-sdk-crypto = { version = "=0.19.1", default-features = false }
+matrix-sdk-store-encryption = { version = "=0.19.1", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+hkdf = "0.13"
+sha2 = "0.11"
+zeroize = { version = "1", features = ["serde"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+panic = "abort"

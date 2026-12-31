@@ -1,0 +1,48 @@
+; What the part of Arbos that is not public may do while a private account is in use. macOS enforces it on that process and
+; on every process it starts. What is not named here is refused. A later rule wins over an earlier one.
+(version 1)
+(deny default)
+
+; The one way out: the door (door.mjs), on this Mac. PORT is localhost and one port.
+(allow network-outbound (remote ip (param "PORT")))
+; Sockets in its own folder: the door's, and the one that finds a second start.
+(allow network-outbound (remote unix-socket (subpath (param "FOLDER"))))
+(allow network-bind network-inbound (local unix-socket (subpath (param "FOLDER"))))
+
+; It writes to its own two folders only. A file that the person downloads is put in place by the door.
+(allow file-write* (subpath (param "FOLDER")) (subpath (param "SCREEN")) (literal "/dev/null"))
+; It reads files, so that one can be attached. Not what other programs keep, nor keys, nor what the door keeps.
+(allow file-read*)
+(deny file-read-data (require-all (subpath (param "HOME")) (regex #"^/Users/[^/]+/(\.|Library/)")))
+(deny file-read-data (subpath (param "OWN")) (subpath "/Volumes/.timemachine") (subpath "/private/var/folders"))
+(allow file-read-data (subpath (param "FOLDER")) (subpath (param "SCREEN")) (subpath (param "APP")) (subpath (param "CODE"))
+  (subpath (string-append (param "HOME") "/Library/Fonts")) (subpath (string-append (param "HOME") "/Library/Keyboard Layouts"))
+  (subpath (string-append (param "HOME") "/Library/Mobile Documents/com~apple~CloudDocs")))
+
+; It starts nothing but its own helpers, which this holds too.
+(allow process-fork)
+(allow process-exec (subpath (param "APP")))
+(allow process-info* signal (target same-sandbox))
+(allow sysctl-read user-preference-read)
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.") (ipc-posix-name "com.apple.AppleDatabaseChanged"))
+
+; The screen and its graphics chip.
+(allow iokit-open-user-client (iokit-connection "IOAccelerator") (iokit-user-client-class "AGPMClient" "AppleGraphicsControlClient" "AppleGraphicsPolicyClient"
+  "AppleMGPUPowerControlClient" "IOAccelerationUserClient" "IOFramebufferSharedUserClient" "IOHIDParamUserClient" "IOSurfaceRootUserClient" "IOSurfaceSendRight" "RootDomainUserClient"))
+
+; Its own helpers find each other by these names.
+(allow mach-register mach-lookup (global-name-regex #"^(life\.arbos\.app|com\.github\.Electron|org\.chromium)\."))
+; Names inside the app itself, by which macOS reads its window aloud, drags and pastes.
+(allow mach-register (local-name-prefix ""))
+(allow mach-lookup (local-name "com.apple.CFPasteboardClient" "com.apple.coredrag"))
+; Services of macOS: windows, fonts, colours, keyboards, the clipboard, the Dock, notifications. Left out on purpose are those
+; that would go out, open a link or start a program for it: LaunchServices, Apple events, URL loading, certificates, name
+; lookup, the keychain, sharing, and the logs of other programs.
+(allow mach-lookup (global-name
+  "com.apple.windowserver.active" "com.apple.windowmanager.server" "com.apple.windowmanager.dragserver" "com.apple.window_proxies" "com.apple.ensemble.dragserver"
+  "com.apple.CARenderServer" "com.apple.MTLCompilerService" "com.apple.cvmsServ" "com.apple.gpumemd.source"
+  "com.apple.fonts" "com.apple.FontObjectsServer" "com.apple.colorsyncd" "com.apple.colorsync.useragent" "com.apple.iconservices" "com.apple.iconservices.store"
+  "com.apple.inputmethodkit.getxpcendpoint" "com.apple.inputmethodkit.launchagent" "com.apple.inputmethodkit.launcher" "com.apple.tsm.uiserver" "com.apple.KeyboardServices.TextReplacementService"
+  "com.apple.pasteboard.1" "com.apple.dock.server" "com.apple.dock.fullscreen" "com.apple.usernotifications.usernotificationservice" "com.apple.usernotifications.listener" "com.apple.tccd"
+  "com.apple.system.notification_center" "com.apple.system.opendirectoryd.libinfo" "com.apple.system.logger" "com.apple.logd"
+  "com.apple.cfprefsd.agent" "com.apple.cfprefsd.daemon" "com.apple.CoreServices.coreservicesd" "com.apple.coreservices.launchservicesd"))

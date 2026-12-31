@@ -1,0 +1,27 @@
+{
+ "files": [
+  "electron/boot.mjs",
+  "electron/arbos-jail/door.mjs",
+  "electron/arbos-jail/jail.sb",
+  "electron/arbos-jail/page.mjs",
+  "electron/arbos-jail/proof.mjs",
+  "electron/arbos-jail/start.mjs",
+  "electron/arbos-jail/welcome.mjs",
+  "electron/arbos-jail/words.json",
+  "electron/arbos-jail/words.mjs",
+  "electron/arbos-chats-relay.mjs",
+  "electron/arbos-helper.mjs",
+  "electron/arbos-mac-update.mjs",
+  "electron/arbos-private-chats.mjs",
+  "electron/arbos-private.mjs",
+  "electron/arbos-secure/rows.mjs",
+  "electron/arbos-twin.svg",
+  "electron/newer-version.mjs",
+  "electron/secure-credentials.mjs",
+  "dist-server/private-box/connector.js"
+ ],
+ "electron": {
+  "electron-v43.8.13-darwin-arm64.zip": "82ed76b2e3e1c8c670e135e081aa6e3b72015e72b3829cc88427c272e5489d5e",
+  "electron-v43.8.13-darwin-x64.zip": "6a10b200799c43ef0b608e527ff42132c58c863889ff5946d735c2ba31a18904"
+ }
+}
