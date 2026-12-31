@@ -29,10 +29,12 @@ export function publicKeyOf(address: string): Buffer | null {
   return addressOf(publicKey) === address ? publicKey : null;
 }
 
-/** An account has two spaces, and a box is opened for one of them until it restarts. In the sealed one nothing of the agent's
- * leaves for the web. The open one has a door that the owner answers for. */
+/** An account has two spaces, and a box is opened for one of them until it restarts. The open one has the internet. In the sealed
+ * one nothing of the agent's leaves for the web, so it is what a box is where nothing says otherwise. */
 export const SPACES = ["sealed", "open"] as const;
 export type Space = typeof SPACES[number];
+/** Sites an owner may block, on all their computers together. */
+export const MAX_BLOCKED = 500;
 /** Security: a key for each space, so that a box is handed no key to the other's files. */
 const VAULT_KEYS: Record<Space, string> = { sealed: "arbos/private-vault/v1", open: "arbos/private-open-vault/v1" };
 

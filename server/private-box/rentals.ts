@@ -1,13 +1,12 @@
 // Rented machines in a private box (docs/arbos/PRIVATE-AGENTS.md, "Rented machines"): what the owner's wallet signs for
-// them, and what the door learns from the two companies that rent them out. The door, the owner's connector and the
-// agent's server share this.
+// them, and how to reach one. The door, the owner's connector and the agent's server share this.
 import { createHash } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
 
 /** Who rents out machines, by the site of its API. */
 export const LIUM = "lium.io", TARGON = "api.targon.com";
-/** The lists of machines on offer. Security: whole addresses, so that asking for one says nothing. */
+/** The lists of machines on offer. */
 export const OFFERS = { [LIUM]: "/api/executors?reliable_only=true", [TARGON]: "/tha/v3/inventory?gpu=true" } as const;
 /** What asks Targon for a key, to the byte: the signature covers it. */
 export const TARGON_TOKEN = { path: "/tha/v3/me/api-tokens", body: JSON.stringify({ name: "Arbos private" }), receiver: "5ERJLYPFSqWb7pv2NF64AnGjz5dL6DmJrsQ9WjiWy7ANrsJ8" } as const;
@@ -23,10 +22,6 @@ export function rentalStatement(site: string, address: string, at: number, now =
   if (site === TARGON) return ["btauth/1", "sr25519", "POST", TARGON_TOKEN.path, createHash("sha256").update(TARGON_TOKEN.body).digest("hex"), `${at}000000000`, address, TARGON_TOKEN.receiver].join("\n");
   return null;
 }
-
-/** Where each says how to reach a machine it rented out. */
-const MACHINE = new Map([[LIUM, /^\/api\/pods\/[\w-]{1,64}$/], [TARGON, /^\/tha\/v3\/orgs\/[\w-]{1,64}\/workloads\/[\w-]{1,64}\/state$/]]);
-export const tellsOfMachine = (site: string, path: string): boolean => MACHINE.get(site)?.test(path) === true;
 
 const podSchema = z.object({ ssh_connect_cmd: z.string().max(300) }), stateSchema = z.object({ public_ip: z.string(), ssh_port: z.number().int().optional() });
 export interface Machine { user: string; host: string; port: number }

@@ -6,8 +6,8 @@ machine of its own, an Intel TDX virtual machine on Phala Cloud, that Arbos cann
 This repository holds the two parts you have to trust for that, so you can read them:
 
 - **The gate** runs in the machine, around the agent. The agent has no other way out. The gate proves what the
-  machine runs, encrypts what is saved, seals each model call for a protected machine at Chutes, and asks you before the
-  agent sends anything of its own to a new site.
+  machine runs, encrypts what is saved, and seals each model call for a protected machine at Chutes. It keeps a
+  record of where the agent goes, and keeps the sites you block closed. Offline, it lets nothing out to the web.
 - **The connector** runs on your computer. It checks the machine's proof before it sends your key or any text.
 
 ## What is not here

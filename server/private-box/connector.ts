@@ -22,7 +22,7 @@ import published from "./release.json" with { type: "json" };
 import { rentalStatement } from "./rentals.ts";
 import { createKeyCheck, keyProofSchema, SHOWN_MODELS, type KeyCheck } from "./sealed.ts";
 import { ROLLED_BACK } from "./vault.ts";
-import { FINNEY, keyfileOf, openStatement, publicKeyOf, SPACES, walletFromKeyfile, type Space, type Wallet } from "./wallet.ts";
+import { FINNEY, keyfileOf, MAX_BLOCKED, openStatement, publicKeyOf, type Space, SPACES, type Wallet, walletFromKeyfile } from "./wallet.ts";
 
 export { keyfileOf, walletFromKeyfile };
 
@@ -110,13 +110,15 @@ type Arbos = Awaited<ReturnType<typeof signIn>>;
 
 // ---- The box ----------------------------------------------------------------------------------------------------------
 
+/** The agent chooses the names and addresses in the gate's record. This holds the longest one it can make. */
+const MAX_ANSWER = 16 * 1024 * 1024;
 interface Reply { status: number; body: unknown; cert: X509Certificate | undefined }
 const ask = (url: URL, agent: Agent, method = "GET", body?: unknown, headers: OutgoingHttpHeaders = {}, waitMs = 60_000) => new Promise<Reply>((resolve, reject) => {
   const asked = request(url, { agent, method, timeout: waitMs, headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json" }) } }, async (res) => {
     try {
       const cert = (res.socket as TLSSocket).getPeerX509Certificate();
       let text = "";
-      for await (const chunk of res) if ((text += chunk).length > 2 * 1024 * 1024) throw new Error("The box sent too much.");
+      for await (const chunk of res) if ((text += chunk).length > MAX_ANSWER) throw new Error("The box sent too much.");
       const status = res.statusCode ?? 0;
       let answer: unknown;
       // Something on the way to the box answers in words of its own, as a gateway does while a box is down.
@@ -155,7 +157,7 @@ const proofSchema = z.object({ v: z.literal(1), checked: z.iso.datetime(), nonce
 type ProofFile = z.infer<typeof proofSchema>;
 /** Each model used, and why its machine's proof does not hold now, if it does not. */
 export interface ModelResult { model: string; at: number; problem: string | null }
-export interface Proof { file: ProofFile; models: ModelResult[]; text: string }
+export interface Proof { file: ProofFile; models: ModelResult[]; text: string; blocked: string[] }
 type ModelCheck = Pick<KeyCheck, "check">;
 const judged = (models: ProofFile["models"], keys: ModelCheck): Promise<ModelResult[]> =>
   Promise.all(models.map(async ({ model, at, proof }) => ({ model, at, problem: await keys.check(model, proof).then(() => null, (error: Error) => error.message) })));
@@ -178,11 +180,12 @@ export async function proof(at: BoxLink, release: BoxRelease, verify?: QuoteVeri
   agent.destroy();
   const { body } = await ask(new URL("/.private/models", at.url), at.agent, "GET", undefined, { [SESSION_HEADER]: at.session });
   const used = z.object({ v: z.literal(1), models: modelsSchema }).parse(body).models, models = await judged(used, keys);
+  const door = await doorOf(at);
   const file: ProofFile = { v: 1, checked: new Date().toISOString(), nonce, tls_key_sha256: spkiHash, box: evidence, models: used };
-  return { file, models, text: `This private box was checked at ${file.checked}.
+  return { file, models, blocked: door.blocked, text: `This private box was checked at ${file.checked}.
 
 ${resultText(release, spkiHash, models)}
-${await leftText(at)}To check it yourself, save the proof and run \`arbos-private check <file>\`. This is what the box answered.
+${leftText(at, door)}To check it yourself, save the proof and run \`arbos-private check <file>\`. This is what the box answered.
 
 ${JSON.stringify(file, null, 2)}
 ` };
@@ -197,51 +200,64 @@ export async function checkFile(text: string, release: BoxRelease, verify?: Quot
   return { text: resultText(release, file.tls_key_sha256, models), holds: models.every(({ problem }) => !problem) };
 }
 
-const doorSchema = z.object({ v: z.literal(1), sites: z.array(z.string()), asked: z.array(z.string().max(300)),
+const doorSchema = z.object({ v: z.literal(1), blocked: z.array(z.string()), renting: z.array(z.string()),
   rents: z.array(z.object({ site: z.string().max(300), at: z.number().int(), agreed: z.boolean() })),
-  totals: z.array(z.object({ site: z.string(), read: z.number(), sent: z.number(), bytes: z.number() })),
-  left: z.array(z.object({ at: z.number(), how: z.enum(["read", "sent", "refused"]), what: z.string(), bytes: z.number() })) });
-/** What the owner is shown of a site is its name and nothing that could pass for more. */
-const SITE = /^[a-z0-9.:[\]_-]{1,300}$/;
+  totals: z.array(z.object({ site: z.string(), opened: z.number(), sent: z.number(), bytes: z.number() })),
+  left: z.array(z.object({ at: z.number(), how: z.enum(["opened", "sent", "refused"]), what: z.string(), bytes: z.number() })) });
+const doorOf = async ({ url, agent, session }: BoxLink, wait = false) => doorSchema.parse((await ask(new URL(`/.private/door${wait ? "?wait=1" : ""}`, url), agent, "GET", undefined, { [SESSION_HEADER]: session })).body);
 
-/** Asks the owner about a site: whether their agent may send to it or, with `rents`, rent machines there with their wallet.
- * Null leaves the question open. */
-type Asks = (site: string, rents: boolean) => Promise<boolean | null>;
-/** Asks the owner, a site at a time, about each one their agent wants to send to, for as long as `link` gives this box. */
+/** Asks the owner whether their agent may rent machines at a site with their wallet. Null leaves the question open. */
+type Asks = (site: string) => Promise<boolean | null>;
+/** Asks the owner about each such site, for as long as `link` gives this box. */
 async function answerDoor(link: () => BoxLink | undefined, wallet: Wallet, asks: Asks): Promise<void> {
   for (let at = link(); at; at = link()) {
     try {
-      const headers = { [SESSION_HEADER]: at.session };
-      const { asked, rents } = doorSchema.parse((await ask(new URL("/.private/door?wait=1", at.url), at.agent, "GET", undefined, headers)).body);
-      const say = (answer: { site: string; yes: boolean; rents?: boolean; signature?: string }) => ask(new URL("/.private/door", at.url), at.agent, "POST", answer, headers);
-      for (const { site, at: when, agreed } of rents) {
+      for (const { site, at: when, agreed } of (await doorOf(at, true)).rents) {
         // Security: the wallet signs one of two sentences, which this program writes, and nothing for any other site.
-        const known = rentalStatement(site, wallet.address, Math.floor(Date.now() / 1000)) !== null, yes = known && (agreed || await asks(site, true));
+        const known = rentalStatement(site, wallet.address, Math.floor(Date.now() / 1000)) !== null, yes = known && (agreed || await asks(site));
         if (yes === null) continue;
         // The owner may have taken longer than such a sentence holds. The box then asks for a new one.
         const statement = yes ? rentalStatement(site, wallet.address, when) : null;
-        await say({ site, yes, rents: true, ...(statement ? { signature: wallet.sign(statement) } : {}) });
-      }
-      for (const site of asked) {
-        // The search question names no site. A name that is neither is refused: left open, it would be asked about without end.
-        const yes = SITE.test(site) || site === SEARCH ? await asks(site, false) : false;
-        if (yes !== null) await say({ site, yes });
+        await ask(new URL("/.private/door", at.url), at.agent, "POST", { site, yes, ...(statement ? { signature: wallet.sign(statement) } : {}) }, { [SESSION_HEADER]: at.session });
       }
     } catch { await pause(3_000); }
   }
 }
 
-/** What went out of the box, by its gate's own account. The agent has no other way out, and cannot write here. */
-async function leftText({ url, agent, session, space }: BoxLink): Promise<string> {
-  const { sites, totals, left } = doorSchema.parse((await ask(new URL("/.private/door", url), agent, "GET", undefined, { [SESSION_HEADER]: session })).body);
-  const lines = left.toReversed().map(({ at, how, what, bytes }) => `${new Date(at).toISOString()}  ${how.padEnd(7)} ${what}${bytes ? ` (${bytes} bytes)` : ""}`);
-  return `${space === "sealed" ? "This is your sealed space: its gate opens no site to your agent." : "This is your open space: its gate lets your agent use the web, and asks you before it sends to a site."}
+/** The site in what a person typed, an address or a name, or null. `www.` goes, so that the whole site is meant. */
+export function siteIn(text: string): string | null {
+  const typed = text.trim(), url = `https://${isIP(typed) === 6 ? `[${typed}]` : typed.replace(/^https?:\/\//i, "")}`, host = URL.canParse(url) ? new URL(url).hostname.replace(/^www\.(?=.+\.)/, "") : "";
+  return host.length <= 253 && /^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)+|\[[0-9a-f:]+\])$/.test(host) ? host.replace(/^\[|\]$/g, "") : null;
+}
 
-Sites you let your agent send to, until the box is turned off: ${sites.join(", ") || "none"}
+/** Closes a site to the agent, or opens it again, in the box when there is one and for the next. Returns the whole list. */
+async function setBlocked(wallet: Wallet, site: string, on: boolean, link?: BoxLink): Promise<string[]> {
+  const mine = blockedSites(wallet);
+  let blocked: string[];
+  if (link) {
+    const { status, body } = await ask(new URL("/.private/blocked", link.url), link.agent, "POST", { site, on }, { [SESSION_HEADER]: link.session });
+    if (status !== 200) throw new Error(refusalOf(body) ?? "The box did not take it.");
+    ({ blocked } = z.object({ blocked: z.array(z.string()) }).parse(body));
+  } else {
+    blocked = [...mine.read().filter((one) => one !== site), ...(on ? [site] : [])];
+    if (blocked.length > MAX_BLOCKED) throw new Error(`You can block ${MAX_BLOCKED} sites.`);
+  }
+  mine.write(blocked);
+  return blocked;
+}
+
+/** What went out of the box, by its gate's own account. The agent has no other way out, and cannot write here. */
+function leftText({ space }: BoxLink, { blocked, renting, totals, left }: z.infer<typeof doorSchema>): string {
+  const lines = left.toReversed().map(({ at, how, what, bytes }) => `${new Date(at).toISOString()}  ${how.padEnd(7)} ${what}${bytes ? ` (${bytes} bytes)` : ""}`);
+  return `${space === "sealed" ? "Your agent works offline: its gate opens no site to it." : "Your agent uses the internet, and its gate writes down where it goes and how much it sends."}
+
+Sites you blocked: ${blocked.join(", ") || "none"}
+
+Sites where you let your agent rent machines, until the box is turned off: ${renting.join(", ") || "none"}
 
 What left the box, by the gate's own account. In all, since it was turned on:
 
-${totals.map(({ site, read, sent, bytes }) => `${site}  read ${read} times, sent to ${sent} times${bytes ? ` (${bytes} bytes)` : ""}`).join("\n") || "Nothing yet."}
+${totals.toSorted((a, b) => b.bytes - a.bytes).map(({ site, opened, sent, bytes }) => `${site}  opened ${opened} times, sent to ${sent} times${bytes ? ` (${bytes} bytes)` : ""}`).join("\n") || "Nothing yet."}
 
 The latest, newest first:
 
@@ -264,17 +280,20 @@ export interface Proved { signature: string; nonce: string; firmware: string; pr
  * `newToken` is asked last, so that a box which proves nothing costs no token. The box starts no agent on files older than `savedAt`.
  * A box that somebody opened is joined in the space it was opened for. One that nobody did becomes the wallet's space, and only
  * where the caller `claims` it: which space a box is, is for the person to choose. */
-export async function openBox(url: string, wallet: Wallet, newToken: (proved: Proved) => Promise<string>, release: BoxRelease, verify?: QuoteVerifier, savedAt: (wallet: Wallet) => number = () => 0, claims = true): Promise<Omit<BoxLink, "url">> {
+export async function openBox(url: string, wallet: Wallet, newToken: (proved: Proved) => Promise<string>, release: BoxRelease, verify?: QuoteVerifier, savedAt: (wallet: Wallet) => number = () => 0, claims = true, blocked?: ReturnType<typeof blockedSites>): Promise<Omit<BoxLink, "url">> {
   const { agent, spkiHash, proved } = await proven(url, release, verify);
   const { space, ...challenge } = z.object({ nonce: z.string().regex(/^[0-9a-f]{64}$/), expires: z.number().int(), space: z.enum(SPACES).nullable() }).parse((await ask(new URL("/.private/challenge", url), agent, "POST", {})).body);
   if (!space && !claims) { agent.destroy(); throw new Failure("gone", "The private box is on, and not opened yet. `arbos-private up` opens it."); }
   const token = await newToken(proved), inside = space ? wallet.in(space) : wallet;
-  const body = JSON.stringify({ token, space: inside.space, vaultKey: inside.vaultKey, savedAt: savedAt(inside) });
+  const body = JSON.stringify({ token, space: inside.space, vaultKey: inside.vaultKey, savedAt: savedAt(inside), blocked: blocked?.read() ?? [] });
   const statement = openStatement({ box: spkiHash, address: wallet.address, ...challenge, body });
   const opened = await ask(new URL("/.private/open", url), agent, "POST", { address: wallet.address, statement, signature: wallet.sign(statement), body });
   if (errorOf(opened.body)?.type === "older_files") throw new Failure("older", OLDER);
   if (opened.status !== 200) throw new Error(refusalOf(opened.body) ?? "The box did not open.");
-  return { agent, space: inside.space, session: z.object({ session: z.string() }).parse(opened.body).session };
+  const { session, blocked: all } = z.object({ session: z.string(), blocked: z.array(z.string()) }).parse(opened.body);
+  // With those that another of the owner's computers blocked.
+  if (all.length) blocked?.write(all);
+  return { agent, space: inside.space, session };
 }
 
 export interface BoxLink { url: string; agent: Agent; session: string; space: Space }
@@ -308,6 +327,24 @@ export function lastSaved(wallet: Wallet, folder = join(homedir(), ".arbos-priva
   };
 }
 
+/** The sites this wallet's owner blocked, as this computer knows them. The box is told before its agent starts. */
+export function blockedSites(wallet: Wallet, folder = join(homedir(), ".arbos-private")) {
+  const file = join(folder, `${wallet.address}.blocked.json`);
+  return {
+    read(): string[] {
+      let text: string;
+      try { text = readFileSync(file, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+      try { return z.array(z.string()).parse(JSON.parse(text)); } catch { throw new Error(`${file} is damaged. It holds the sites you blocked. Delete it to go on without them.`); }
+    },
+    write(sites: string[]) {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      writeFileSync(`${file}.${process.pid}`, JSON.stringify(sites), { mode: 0o600 });
+      renameSync(`${file}.${process.pid}`, file);
+    },
+    forget() { rmSync(file, { force: true }); },
+  };
+}
+
 /** Security: the page is the agent's program too, and on this computer no door stands before it. Whatever rules it came
  * with, it loads from and speaks to the box alone. A browser holds a page to every policy it is given. No policy holds
  * WebRTC or a link to another site, so only the desktop app, which stops both, keeps a dishonest page in. */
@@ -320,10 +357,6 @@ const notProved = (error: Error) => `${unanswered(error) ? "The box could not be
 const COOKIE = "arbos_private";
 /** Where a company's sign-in page sends the owner's browser back to (server/mcp-oauth.ts), and what it may bring. */
 const SIGN_IN_RETURN = "/mcp-oauth/callback", RETURNED = new Set(["code", "state", "iss", "error"]);
-/** What the box calls the question about searching (door.ts). */
-const SEARCH = "web search";
-/** Ports that take mail to send on, to anyone. */
-const SENDS_MAIL = /:(?:25|465|587)$/;
 /** Serves the box's app to this computer's browser. Another program or web page here must not get in, so the first
  * visit carries `key`, later ones a strict cookie, and a request for any other host name is refused. */
 export function serveLocally(link: () => BoxLink | undefined, relink: () => void, wallet: Wallet, prove: (link: BoxLink) => Promise<string>) {
@@ -417,11 +450,12 @@ export function serveLocally(link: () => BoxLink | undefined, relink: () => void
 const HELP = `arbos-private: an agent only you can read, paid for and opened with a Bittensor hotkey
 
   up      start your private agent, or connect to it, and open it on this computer
-          --open starts your open space, where agents can use the web and your apps. The sites
-          there can read what they send. They cannot see the files of your sealed space.
+          Your agent can use the internet. \`verify\` lists where it went and what it sent.
+          --offline starts a separate place instead, with files of its own and no internet.
           --accept-older starts it even when files this computer saw saved are missing
   verify  check the running box again, and list what your agent opened and sent
           --save <file> keeps the proof. It shows which models you used, and when.
+  block <site>, unblock <site>  close a site to your agent, or open it again
   check <file>  check such a proof. It needs no wallet and nothing from Arbos
   fund    show the address to send TAO to, and your balance
   down    save the agent and stop the box
@@ -446,7 +480,7 @@ interface Opening { passed?: ((step: "computer" | "proof" | "files", proved?: Pr
 
 async function connected(arbos: Arbos, wallet: Wallet, release: BoxRelease, box: Box, { acceptOlder = false, recalls, claims, verify, signal, passed }: Opening = {}): Promise<BoxLink> {
   // The token is asked for once the box has proved itself, and not before.
-  const url = box.url!, link = { url, ...await openBox(url, wallet, (proved) => { passed?.("proof", proved); return arbos.token(box.id); }, release, verify, (inside) => acceptOlder ? 0 : lastSaved(inside).read(), claims) }, seen = lastSaved(wallet.in(link.space));
+  const url = box.url!, link = { url, ...await openBox(url, wallet, (proved) => { passed?.("proof", proved); return arbos.token(box.id); }, release, verify, (inside) => acceptOlder ? 0 : lastSaved(inside).read(), claims, blockedSites(wallet)) }, seen = lastSaved(wallet.in(link.space));
   for (let since = Date.now(); ; await pause(200, signal)) {
     const { state, error, saved_at } = await patiently(() => boxStatus(link), signal);
     if (state === "open" || state === "starting" && saved_at) passed?.("files");
@@ -553,7 +587,7 @@ async function stopped(arbos: Arbos, wallet: Wallet, release: () => BoxRelease, 
 }
 
 /** Deletes everything that was saved in either space, once the box is gone. */
-const erased = async (arbos: Arbos, wallet: Wallet) => { await settled(arbos); await arbos.erase(); for (const space of SPACES) lastSaved(wallet.in(space)).forget(); };
+const erased = async (arbos: Arbos, wallet: Wallet) => { await settled(arbos); await arbos.erase(); for (const space of SPACES) lastSaved(wallet.in(space)).forget(); blockedSites(wallet).forget(); };
 
 const down = async (arbos: Arbos, wallet: Wallet, force: boolean, erase: boolean) => {
   if (erase) {
@@ -633,6 +667,7 @@ async function connect({ relay, wallet, release, port, say, lost, asks, ...openi
     return { space, address, start: `${address}/?key=${local.key}`,
       /** For a window the box has no part in: the page is the agent's, and can draw anything. */
       proof: () => proved(link!),
+      block: (site: string, on: boolean) => setBlocked(wallet, site, on, link),
       close };
   } catch (error) { local.close(); throw error; }
 }
@@ -641,13 +676,10 @@ async function up(relay: string, wallet: Wallet, port: number, acceptOlder: bool
   // First of all: a build that could not trust a box must not have one started and paid for.
   const release = pinnedRelease(published);
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
-  const asks: Asks = async (site, rents) => /^y(?:es)?$/i.test((await terminal.question(rents
-    ? `Your agent wants to rent machines at ${site}. It signs in there with your key and can spend the balance you have there. That site, and whoever runs a rented machine, can learn anything your agent sends them. Allow it until the box is off? [y/N] `
-    : site === SEARCH ? "Your agent wants to search the web. Arbos and the search company, Desearch, see each search, which can hold anything your agent knows. Allow it until the box is off? [y/N] "
-    : `Your agent wants to send things to ${site}. ${SENDS_MAIL.test(site) ? "It can then send email to anyone, with anything it knows." : "That site can then learn anything your agent knows."} Allow it until the box is off? [y/N] `)).trim());
+  const asks: Asks = async (site) => /^y(?:es)?$/i.test((await terminal.question(`Your agent wants to rent machines at ${site}. It signs in there with your key and can spend the balance you have there. That site, and whoever runs a rented machine, can learn anything your agent sends them. Allow it until the box is off? [y/N] `)).trim());
   const recalls = async (at: number) => /^no?$/i.test((await terminal.question(`Your newest save was made at ${new Date(at).toLocaleString()}. This computer never saw your agent saved, so it cannot tell whether a later one is missing. Did you work after that? [Y/n] `)).trim());
   const { space, start, close } = await connect({ relay, wallet, release, port, acceptOlder, asks, recalls, say: (line) => line instanceof Error ? report(line) : console.log(line), lost: () => {} });
-  console.log(`The box proved what it runs, and is yours. This is your ${space} space.\nOpen ${start}\nCtrl+C disconnects. The box keeps working, and costs, until \`arbos-private down\`.`);
+  console.log(`The box proved what it runs, and is yours. ${space === "sealed" ? "Your agent works offline here." : "Your agent can use the internet."}\nOpen ${start}\nCtrl+C disconnects. The box keeps working, and costs, until \`arbos-private down\`.`);
   await new Promise<void>((resolve) => { process.once("SIGINT", resolve); terminal.once("SIGINT", resolve); });
   terminal.close();
   close();
@@ -671,19 +703,26 @@ export function privateAccounts(relay: string, release: BoxRelease | null = Obje
 }
 
 async function main(): Promise<void> {
-  const { values, positionals: [command = "help", path] } = parseArgs({ allowPositionals: true, options: { wallet: { type: "string" }, relay: { type: "string", default: "https://relay.arbos.life" }, port: { type: "string", default: "8717" }, force: { type: "boolean", default: false }, erase: { type: "boolean", default: false }, "accept-older": { type: "boolean", default: false }, open: { type: "boolean", default: false }, save: { type: "string" } } });
+  const { values, positionals: [command = "help", path] } = parseArgs({ allowPositionals: true, options: { wallet: { type: "string" }, relay: { type: "string", default: "https://relay.arbos.life" }, port: { type: "string", default: "8717" }, force: { type: "boolean", default: false }, erase: { type: "boolean", default: false }, "accept-older": { type: "boolean", default: false }, offline: { type: "boolean", default: false }, save: { type: "string" } } });
   if (command === "check" && path) {
     const { text, holds } = await checkFile(readFileSync(path, "utf8"), pinnedRelease(published));
     console.log(text);
     if (!holds) process.exitCode = 1;
     return;
   }
-  if (!["up", "verify", "fund", "down"].includes(command)) return void console.log(HELP);
+  const blocks = command === "block" || command === "unblock", site = blocks && path ? siteIn(path) : null;
+  if (blocks && !site) throw new Error("Name one site, such as example.com.");
+  if (!blocks && !["up", "verify", "fund", "down"].includes(command)) return void console.log(HELP);
   if (!values.wallet) throw new Error("Name your hotkey file with --wallet.");
   const relay = new URL(values.relay).origin;
   if (!relay.startsWith("https://") && !/^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(relay)) throw new Error("--relay must be an https address.");
   const wallet = walletFromKeyfile(readFileSync(values.wallet, "utf8"));
-  if (command === "up") return up(relay, wallet.in(values.open ? "open" : "sealed"), Number(values.port), values["accept-older"]);
+  if (command === "up") return up(relay, wallet.in(values.offline ? "sealed" : "open"), Number(values.port), values["accept-older"]);
+  if (site) return atArbos(relay, wallet, async (arbos) => {
+    const box = await arbos.box(), link = box?.state === "running" && box.url ? await connected(arbos, wallet, pinnedRelease(published), box, { claims: false }).catch((error: Error) => { if (kindOf(error) === "gone") return undefined; throw error; }) : undefined;
+    console.log(`Blocked: ${(await setBlocked(wallet, site, command === "block", link)).join(", ") || "none"}`);
+    link?.agent.destroy();
+  });
   await atArbos(relay, wallet, (arbos) => command === "fund" ? fund(arbos) : command === "verify" ? verify(arbos, wallet, values.save) : down(arbos, wallet, values.force, values.erase));
 }
 

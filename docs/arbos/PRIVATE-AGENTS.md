@@ -14,7 +14,7 @@ for themselves. There is no email, no login and no password.
 | TEE host (dstack, on Phala Cloud) | Intel TDX | IP address, times, sizes |
 | Model (Chutes) | Intel TDX and confidential GPUs | the prompt, inside its own TEE |
 | Storage (Hippius) | subnet 75 | encrypted snapshot files, their sizes and times |
-| Encrypted chats | a window of the desktop app, on the owner's computer | what the people in them write; the box and its agent get nothing of it, and Arbos only who and when |
+| Encrypted chats | the desktop app, on the owner's computer | what the people in them write; the agent's page is given only the chats' names and which have something new, and Arbos only who and when |
 
 The agent container runs the same server as an ordinary hosted box. Its `ARBOS_RELAY_URL` is the gate, not Arbos. The
 gate answers the few calls the server needs and refuses every other one. So no existing feature can send text to
@@ -31,7 +31,7 @@ Some features stay, in a form that asks Arbos nothing:
 - The safety check asks the agent's own model, sealed like any other call. Only a plain "no" lets an action run.
 - Artifacts are listed, previewed and downloaded in the box. They have no share link, and neither do saved apps.
 - A notice is shown in the app while it is open, and kept in its list. Nothing is pushed to a phone.
-- The agent searches the web and opens pages through the gate's door (below).
+- The agent uses the internet through the gate's door (below).
 - Machines are rented at Lium and Targon from in the box, with the owner's own key and balance there ("Rented machines").
 - Mailboxes and apps are connected from in the box, straight to the service ("Connected apps").
 - A skill is not loaded when the box never has a tool that its manifest names in `requiredTools`.
@@ -43,60 +43,63 @@ This covers what is built in. The next section covers everything else that the a
 A private account has two spaces. Each has agents, chats and files of its own, saved under a key of its own, and runs on a
 machine of its own. One is on at a time.
 
-- **Sealed** is the one that a box is unless its owner's wallet signed otherwise. Its door stays shut: no page, no search,
-  no connected app, no package to install, no rented machine, and no question to the owner that could open one. Files,
-  code, memory, several agents and the models that prove their machine work as ever.
-- **Open** is the space for the web. The door asks its owner site by site, as the next section says.
+- **Online** is the usual one. The agent uses the internet as it would on any computer. The door writes down where it goes,
+  and the owner can block sites. In the code and the protocol this space is `open`.
+- **Offline** is for work that must not leave. Its door stays shut: no page, no search, no connected app, no package to
+  install, no rented machine, and no question to the owner that could open one. Files, code, memory, several agents and the
+  models that prove their machine work as ever. In the code and the protocol this space is `sealed`.
 
-The gate enforces this, not the agent. It learns the space from the body that the owner's wallet signs, and keeps it until
-the box restarts, also when the start fails. The box gets the storage key of that space and never the other's, so
-an agent in the open space has no way to read a sealed file. To move a file, download it in one space and attach it
-in the other.
+**Only offline keeps the agent from sending what it knows to a site.** Online, the agent can send anything to any site that
+isn't blocked, by its own choice or because a page tricked it. The owner can see afterwards which sites those were and how
+much went to each.
+
+The gate enforces this, not the agent. It learns the space from the body that the owner's wallet signs, and a box is offline
+where nothing says otherwise. It keeps the space until the box restarts, also when the start fails. The box gets the storage
+key of that space and never the other's, so an online agent has no way to read an offline file. To move a file, download it
+in one space and attach it in the other.
 
 In the desktop app the page of each space has an address of its own, so neither reads what the other left in the
-browser. The window's title names the space, and only the app can set it. From the sealed space no link opens. The app
+browser. A switch in the settings, "Work offline", goes from one to the other. The window's title says
+when it is the offline one, and only the app can set it. From the offline space no link opens. The app
 offers to copy the address instead, because the agent wrote it and could have put anything it knows in it.
 
 ## The door
 
-This is the door of the open space. In the sealed one it is shut.
-
-The agent's source is not public, so nobody outside Arbos can check that it is honest. The box is built so that this
-matters little: the agent holds the owner's words, and has no way of its own to send them anywhere.
+This is the door of the online space. In the offline one it is shut.
 
 The agent's container is on a Docker network with no route out, no name server and no address of the machine
 (`networks` in `deploy/arbos-private/release.ts`, which the proof covers). It reaches the gate and nothing else. For the
-web, the gate runs a proxy, the door (`server/private-box/door.ts`). Its source is public. It looks up names itself, and
-opens TLS itself, so it sees each request in full. These are its rules.
+internet, the gate runs a proxy, the door (`server/private-box/door.ts`). Its source is public. It looks up names itself. For
+web addresses it opens TLS itself too, so it sees each request in full. These are its rules.
 
-- **A link that came from outside may be opened.** That is a search result, or a link on a page that was itself opened
-  this way. The agent did not write such a link, so the link can hold nothing of the owner's. The door sends the same few
-  headers each time, and none of the agent's.
-- **A few public sites may be read at the addresses that `READABLE` lists**, such as an article, a package or a
-  repository. Their answers can repeat what they were asked, so they open no further link.
-- **A search asks the owner once.** It goes through Arbos to Desearch, the search company that an ordinary box uses, on
-  Arbos's key and at the ordinary price. So Arbos reads the words of a search, and Desearch reads them without learning
-  whose they are. Arbos keeps neither them nor the answer. The question says who sees them, and until there is a yes no
-  word is sent. The door leaves addresses out of the words, because an address in them could come back as a result.
-- **Everything else asks the owner, once a site.** That is every form, sign-in, API, upload and SSH connection, and every
-  address the agent made up. A site is one host at one port: a yes to `example.com` covers neither a name under it nor the
-  same host without encryption. The question names any port but the usual one, and what goes there need not be encrypted. The question is put by the connector: a window of the desktop app, or a line in the
-  terminal. The box can neither draw it nor answer it. A yes lasts until the box is turned off,
-  and a no for a day. After ten noes in a day the owner is asked nothing more until the next.
-- **Arbos' own servers are never allowed.**
-- **A page is read whole before the agent gets it**, at the door's own pace. A site could otherwise see how fast the agent
-  reads, and an agent could speak by that. A file of more than 1 GB is refused.
+- **The internet is open, without a question for each site.** That is pages, forms, sign-ins, APIs, uploads, SSH and mail. The
+  owner agrees to it once, when their wallet signs for an online box.
+- **A site that the owner blocked is closed**, at every port, with every name under it: `example.com` covers
+  `www.example.com` and `api.example.com`. Blocking ends what is under way there. A blocked site can still be reached by
+  another name or address that it has, so a block is for a site the owner doesn't want used, and not a wall around their words.
+- **Arbos' own names and the addresses next to the machine are always closed.**
+- **Renting a machine asks the owner**, because it signs in with their wallet and spends their money ("Rented machines").
+- **A search goes through Arbos to Desearch**, the search company that an ordinary box uses, on Arbos's key and at the
+  ordinary price. So Arbos reads the words of a search, and Desearch reads them without learning whose they are. Arbos keeps
+  neither them nor the answer. Desearch says it keeps searches for 12 months. A box makes at most 500 searches a day.
 
-The door counts what it opened and sent at each site for as long as the box is on. It also keeps the last thousand of
-these, and the last thousand that it refused, with the first 500 letters of each. The agent cannot change them.
-"Verified private" in the app's menu, and there "See the proof", shows all this in a window of the app's own. In a browser the
-agent's page draws those words, so go by the app.
+The door counts what was opened and sent at each site for as long as the box is on, addresses and headers included. It counts 2,000 sites
+apart, and any after that together as "other sites". It also keeps the last thousand of
+these, and the last thousand that it refused, with the first 500 letters of each. The agent cannot change them. For
+anything but the web, such as SSH, it knows the host, the port and how much was sent, and not what.
+
+"Verified private" in the app's menu shows all this on a screen of the app's own, with "Block" beside each site and the list
+of blocked ones. In the terminal, `arbos-private block <site>` does the same. The list is kept on the owner's computer
+(`~/.arbos-private`) and in the box, not at Arbos. The box gets it before its agent starts. A computer that joins a box adds the sites it knows, so one
+that was unblocked elsewhere can come back with it. A site blocked on one computer is known on another only after that one has
+joined the same box. Unblocking asks first, in a window that the agent's page
+cannot draw. In a browser the agent's page draws the record, so go by the app.
 
 The agent also writes the page that the owner looks at, and that page runs on the owner's computer, not behind the door.
 So the connector holds it to the box's address with a content security policy. A browser has no policy for WebRTC or for
 following a link, and none for looking up a name. The desktop app closes all three: the page's session has no network and no
-name server but the box, and opening another site
-asks first, with the whole address shown. **In an ordinary browser, a dishonest page could still use those.** Use the
+name server but the box. Opening another site in the owner's own browser
+asks first, with the whole address shown, because that browser is on the owner's network and signed in as them. **In an ordinary browser, a dishonest page could still use those.** Use the
 desktop app.
 
 What a dishonest agent could still do is in "Limits".
@@ -115,8 +118,7 @@ the provider with their own wallet, not with Arbos credits.
    the connector writes itself. The box says only where and when, so it cannot have anything else signed. The question comes
    from the agent's server by the gate's inner side, with a token that the agent's shell never sees. The key that the provider
    answers with is kept in the server's own folder, which that shell cannot read, for one start of the box. Lium keeps one such key a wallet: signing in here ends an earlier one.
-3. **Use.** `ssh <lease id>` works in the agent's shell once the machine runs, as does `scp`. The door opens the
-   machine's address without another question, because it reads that address from the provider's own answer.
+3. **Use.** `ssh <lease id>` works in the agent's shell once the machine runs, as does `scp`.
 4. **Stop.** Lium is told the end when the machine is rented, and ends it by itself. It runs until then when the box is turned off. Targon has no such setting. There the box stops the
    machine when its time is up, and again when the owner turns the box off, which is refused while one could not be stopped.
 
@@ -124,7 +126,7 @@ the provider with their own wallet, not with Arbos credits.
 or when Targon does not take the order to stop. It also happens when Targon ends the box's key while the owner's app is
 closed, because only the app can sign in again. The machine then runs until the box is on and signed in at Targon again, or
 until the balance there is spent. The box looks there now and then for machines under its own names (`arbos-box-…`) that it
-has no record of, and stops them.
+has no record of, and stops them. It cannot do so while the owner blocks `targon.com`.
 
 The provider sees the wallet, the box's address and what was rented. Whoever runs a rented machine can read all that is on it.
 It is not a private box.
@@ -135,12 +137,12 @@ name of the key in Lium's answer, and that Targon gives a token to a hotkey's si
 ## Connected apps
 
 In other accounts, one company in between holds the sign-ins to most apps, and can read what passes. A private box does
-without it. It connects to each service itself, through the door, so the owner is asked before the first connection to
-each one. The passwords and tokens stay in the box and its encrypted snapshots.
+without it. It connects to each service itself, through the door. The passwords and tokens stay in the box and its encrypted
+snapshots.
 
 - **Mail** works with any provider that lets a mail program in with a password. Gmail needs an app password, which Google
-  makes for accounts with 2-step verification. Outlook.com takes none, so it cannot be connected. Reading and sending are
-  two questions, such as `imap.gmail.com:993` and `smtp.gmail.com:587`, and either can be refused. In an ordinary account
+  makes for accounts with 2-step verification. Outlook.com takes none, so it cannot be connected. Blocking
+  `smtp.gmail.com` leaves reading and stops sending. In an ordinary account
   Arbos looks up a provider's servers on the internet. Here it knows the large providers and otherwise asks for the server's name.
 - **Apps** that run their own tool server and let a program sign up by itself connect with one tap: Notion, Linear and
   Sentry have a card, and any other can be added by its address. Google Drive, Google Calendar, Slack and GitHub do not let
@@ -150,9 +152,6 @@ The app's own sign-in page opens in the owner's ordinary browser. It sends that 
 `http://127.0.0.1:<port>/mcp-oauth/callback`. This is the one address the connector answers without the owner's cookie. It
 hands on only `code`, `state`, `iss` and `error`, and the box checks the one-time `state`. The page that the browser
 then shows is the connector's own, and holds nothing that the agent wrote.
-
-A yes lasts until the box is turned off. After that, the first task that needs an app asks again and waits 20 seconds. Without an
-answer it goes on without that app, and the sign-in is kept for the next time.
 
 Nobody has connected a real account this way yet. It is tested against stand-ins, and which companies let the box sign up is
 taken from what their servers say about themselves.
@@ -167,10 +166,10 @@ without the owner's app refusing the box. What an outsider can learn about the t
   ("Checking a release yourself").
 - **The agent** is Arbos' own server with its skills and tools. Its image is in a private registry. You can check that
   every box of a release runs the same agent, and that it is the one the release names. **What is inside that image is Arbos'
-  word.** It sees everything you give your agent, and the door is what keeps it in.
+  word.** It sees everything you give your agent. Offline, the door keeps it in. Online, the door shows you where it went.
 
 So a private box keeps your agent from its host, the relay, the storage and the model's host, and it keeps the agent's own
-program from sending your files away unseen. It does not show you what that program does inside the box.
+program from sending your files away unseen. Offline, it keeps it from sending them at all. It does not show you what that program does inside the box.
 
 ### How the agent's image arrives
 
@@ -187,7 +186,7 @@ what is missing, its browser says that it is on its way, and the app shows one l
 ### What the owner can see of the skills
 
 The private registry keeps the image from the public. A box's owner is closer to it: their agent works from the skills and
-has a shell in that image. Three guards keep a plain copy from them (`server/arbos/skill-guard.ts`).
+has a shell in that image. Guards keep a plain copy from them (`server/arbos/skill-guard.ts`).
 
 - The agent's shell cannot open the instructions or the manifest of a shipped skill. What lies beside them, such as a
   page template, stays readable, because the agent uses it.
@@ -240,23 +239,27 @@ The connector then speaks only to that TLS key.
 ### "Verified private"
 
 This entry in the desktop app's menu and account settings does all of that again, and then checks the models. `verify` does the same in
-a terminal. The answer is a dialog of the app's own, which the agent's page can open but neither draw nor answer.
+a terminal. The answer is a page of the app's own, shown beside the sidebar of the box's page
+until the owner goes back. The agent's page can open it but not draw it. The title of the window says "Verified private" only for the
+app's own. Below the lines here it has what the gate says left the
+box, the fingerprints and the raw proof.
 
 | Line | What the owner's computer checked just now |
 |---|---|
 | Machine | steps 1 and 2 |
 | Program | steps 3 and 4 |
+| Gate | the same steps: that program gives the agent no way out but the gate. |
 | Model | for each of the last 8 models used, step 3 of "Private inference" for the machine that last answered |
 
 The gate keeps the evidence it accepted for those machines, and `GET /.private/models` gives it to the owner's session. The connector
 runs the same public code on it (`check` in `sealed.ts`), and gets the list of models and guest images from Chutes itself. So it asks
 Intel or Phala, Chutes and NVIDIA, who see the owner's IP address. NVIDIA also sees that machine's GPU evidence. None is told the wallet.
 
-The dialog also says what is not proved: the code of the agent and of the desktop app is not public, and the gate around the agent is
-what controls what leaves the machine.
+The code of the agent and of the desktop app is not public, and the proof says nothing of what it does. The gate around the agent
+controls what leaves the machine.
 
 A box that no longer holds is let go of at once. A check that could not be made says so and changes nothing. A model that does
-not hold is named, and the dialog no longer says "Verified private".
+not hold is named, and the screen no longer says "Verified private".
 
 **Save the proof** writes one JSON file with the evidence for the box and the models. `arbos-private check <file>` runs those checks
 on it with no wallet and nothing from Arbos, and exits with 1 when a model does not hold. The file names the models used and when,
@@ -274,7 +277,7 @@ wallet to sign an `open` statement becomes the owner until the box restarts. If 
 gate refuses the real owner and keeps nothing they sent.
 
 `POST /.private/challenge` gives `{nonce, expires, space}`, where `space` is the one the box was opened as, or null. `POST /.private/open` takes `{address, statement, signature, body}`,
-where `body` is a string holding the JSON `{token, space, vaultKey, savedAt}`, with `space` one of `sealed` and `open`, and `statement` is these lines:
+where `body` is a string holding the JSON `{token, space, vaultKey, savedAt, blocked}`, with `space` one of `sealed` and `open` and `blocked` the sites that this computer knows to be blocked, and `statement` is these lines:
 
 ```
 arbos/private-box/v1
@@ -288,7 +291,8 @@ expires:<unix seconds>
 body:<SHA-256 of body>
 ```
 
-The gate checks every line, accepts the nonce once, and answers with a session token held in memory on both sides. It
+The gate checks every line, accepts the nonce once, and answers with a session token held in memory on both sides, and with
+all the sites that are blocked in this box. `POST /.private/blocked` takes a new list, with that session. The gate
 answers 409 `other_space` when the box was opened as the other space. A computer that joins an opened box therefore uses the
 space it is, and sends that one's key. A box that nobody opened yet becomes the space that the person turns on, and is never
 opened by a computer that only joins. When a box restarts, a computer that was joined to it opens it as the space it was. When two
@@ -320,7 +324,7 @@ of their own: 1 KB for one file and 15 KB for three hundred. They also see the l
 a disk with no room for the filling, it is deleted again and the save is made without it.
 
 restic encrypts on the box. The key is HKDF-SHA256 of the wallet's secret, with the address as info and
-the salt `arbos/private-vault/v1` for the sealed space or `arbos/private-open-vault/v1` for the open one. The relay and Hippius hold only ciphertext. A signature cannot stand in for the secret here, because
+the salt `arbos/private-vault/v1` for the offline space or `arbos/private-open-vault/v1` for the online one. The relay and Hippius hold only ciphertext. A signature cannot stand in for the secret here, because
 sr25519 signatures are random.
 
 The relay could delete the newest snapshot or hold it back, so that an agent starts from old files. The connector
@@ -368,24 +372,31 @@ The relay bills from the token counts that Chutes sends beside the encrypted str
 ## Using it
 
 In the Arbos desktop app, choose "Use a private account" on the sign-in screen. The button shows only in a build whose
-`release.json` names a published box. The app then creates a key, or takes a key file, and shows the credit, the price
-and the address to send TAO to. It starts nothing, and nothing costs, until the person presses "Turn on", which turns on the sealed space, or "Turn on open space", which warns first. The box then opens in the
-same window as any Arbos agent.
+`release.json` names a published box. "Get started" creates a key and has the person save a copy, and "I have a key" takes a key
+file. Without credit the app then shows the price and the address to send TAO to. Credit that arrives shows there by itself, with
+"Turn on". Nothing starts, and nothing costs, until the person presses it. The agent is online, and Settings says who
+sees a search. "Work offline", under "More", turns on the offline space. Each keeps its own files. When this computer saw the
+offline space saved last, "Work offline" says that those files are there. The box then opens in the same window as any Arbos agent.
 
-The app holds the connector in its own process (`electron/arbos-private.mjs`). The key is kept encrypted by the
+The app holds the connector in its own process. The key is kept encrypted by the
 system's credential store, and an app that has none does not keep it. A new key is used only once its copy is saved.
 Quitting the app leaves the box on, but a quit waits for a box that is being turned off. "Turn off your private computer" in the account settings saves the agent and ends the
-cost. Signing out does the same and removes the key from the computer. "Open space" there, or "Sealed space" in the open one,
-saves this space, turns it off and turns the other on. The page of the box can only ask for this. The
+cost. Signing out does the same and removes the key from the computer. The switch "Work offline" there
+saves this one, turns it off and turns the other on. The page of the box can only ask for this. The
 app asks the person first.
 
-**Encrypted chats with people** open in a window of the app's own (`electron/arbos-private-chats.mjs`), from the menu, the
-account settings, or the screen shown while the computer is off. They need no box and no credit. The box's page can ask for
-the window, and learns nothing. The first time, the app says what Arbos sees and asks once; until then nothing is
+**Encrypted chats with people** are listed in the sidebar and open beside it, in a view of the app's own that no page of the box can
+read or draw on. They also open from the menu, the account settings, and the screen shown while the computer is off. They need no
+box and no credit. The app keeps them. The box's page learns the chats' names, their order and
+which have something new, under ids that change at each start, and no word, address or code. The first time, the app says what Arbos sees and asks once; until then nothing is
 registered. The wallet then signs the app in at Arbos as a device of its own, and a key made from the wallet's seed
 (`chatKey`) locks the account's chat identity, so that another computer with the same wallet reads the same chats with nothing
 to type. People find each other by name, handle or full wallet address. Only encrypted chats are shown or started: no chats
 with an agent, no calls and no files.
+
+The settings there say who can start a chat with the owner: anyone, or only people they know, which Arbos holds others to. The
+owner can block the other person of a direct chat. Arbos then opens no new one between them, and the app no longer lists that
+chat or tells of messages in it.
 
 "Safety code" in an open chat shows 60 digits for each other person, made on the computer from both people's chat
 identities (`crates/arbos-matrix/src/safety.rs` in the relay's repository). Two people who read each other the same digits,
@@ -408,7 +419,7 @@ node connector.js fund --wallet <hotkey file>
 node connector.js up --wallet <hotkey file>
 ```
 
-`up` turns on the sealed space, and `up --open` the open one. It prints a link that opens the agent's usual app. The link's host is a name made from the wallet, under `.localhost`,
+`up` turns on the online space, and `up --offline` the offline one. It prints a link that opens the agent's usual app. The link's host is a name made from the wallet, under `.localhost`,
 so that other programs on the computer do not receive the app's cookie. `verify` checks the box again, and `down` saves
 the agent and stops the box. `up` stops a box that it started and that does not prove itself. Wallets in browser extensions cannot be used, because they do not give out the secret the
 storage key is made from.
@@ -423,7 +434,7 @@ storage key is made from.
       `compose_file` on the machine and guest image that the file names.
    2. Its port 8080 answers once the build is done. Download `/proof.json` and `/image.tar`, and stop the machine.
    3. Push the archive to a public registry unchanged, for example with `skopeo copy --preserve-digests`. Publish the proof.
-3. Build the agent's image for amd64 with `PRIVATE=1 deploy/arbos-box/build.sh <tag>`, which leaves out the desktop,
+3. Build the agent's image for amd64 with `PRIVATE=1 deploy/arbos-box/build.sh <tag>`, which leaves out
    Tailscale, Claude Code and Codex: a private box uses none of them, and downloads the image at each start. The script also
    cuts it into `<tag>-first`, `<tag>-browser` and `<tag>-tools`. Push these three to the private registry with
    `docker push`. The digests are the ones that it prints.
@@ -510,7 +521,7 @@ A box token (`pbx_` and 64 hex digits) opens these and nothing else:
 | `GET /private/spend?days=30` | as `GET /me/credits/spend`: the owner's own spending, one total a kind |
 | `POST /private/e2e/lease` | `{chute_id, instances}`, a confidential chute and the 1 to 256 instances to choose from → `{v:1, instance_id, e2e_pubkey, nonce, expires_at}` |
 | `POST /private/e2e/invoke` | headers `x-chute-id`, `x-instance-id`, `x-e2e-nonce`; the sealed bytes, at most 8 MiB → Chutes' event stream |
-| `/private/vault/…`, `/private/open-vault/…` | the sealed space's snapshots and the open one's: restic's REST protocol v2, the token as a bearer or as the Basic password |
+| `/private/vault/…`, `/private/open-vault/…` | the offline space's snapshots and the online one's: restic's REST protocol v2, the token as a bearer or as the Basic password |
 
 The relay creates a box only when the host's compose hash equals the configured one. A box is charged by the minute from
 the time it is ready. When the credit is spent the box is closed; its snapshots stay. The credit must be a deposit, or a
@@ -533,10 +544,10 @@ which the connector does after each visit, leaves it. An account with an open bo
   sealed at once would close this, but Chutes then leaves out the token counts the relay bills by. Chutes' next format
   numbers the pieces; move to it when its API serves it.
 - The size of each piece is visible to the relay, and may let it guess at some of the text.
-- A sealed space is not without any trace. Arbos sees when a model is called, which one, how much went in and out, how large
+- The offline space is not without any trace. Arbos sees when a model is called, which one, how much went in and out, how large
   the snapshots are and when they are made, and that the agent looks at its balance. A dishonest agent could signal with
   these, as the limit on slow signals below says.
-- An address copied from the sealed space and opened elsewhere tells its site whatever the agent put in it.
+- An address copied from the offline space and opened elsewhere tells its site whatever the agent put in it.
 - Anyone who can reach a box can ask which space it was opened as.
 - A box's token reaches the snapshots of both spaces, as ciphertext. A gate that broke could delete or copy the other
   space's, and could not read them.
@@ -545,23 +556,18 @@ which the connector does after each visit, leaves it. An account with an open bo
 - An agent that is tricked by what it reads can act as its owner inside the box if its inner sandbox is off. The compose
   gives the sandbox what it needs. Check that it reports on in the first real box.
 - What the agent's image does inside the box is Arbos' word ("Two images"). Its digest is checked, and its contents are not.
-- A dishonest agent could still signal, slowly. In the open space it could choose which links to open, among pages that Arbos prepared. The
-  door opens at most 300 links a day at a site and 3,000 in all, which is a few kilobytes a day. When it
-  opens them says something too. It could vary how long and how many its model calls are, whose token counts the relay sees
-  and the owner pays for, or how large its snapshots are. Nothing here stops these. They could carry a password or a short
-  text. The gate makes at most 20,000 model calls a day and 16 at once, so over weeks they could carry more.
-- A yes to searching is a yes to up to 500 searches a day of 300 letters, which Arbos and Desearch can read. That Arbos
-  keeps none of them is its word.
-- A few parties get words that the agent chose, without a question to the owner. Each site in `READABLE`
-  gets up to 5,000 addresses a day, and GitHub also the questions that `git` asks. Some of these sites publish how often a
-  page was read or a file downloaded, which anyone can read, Arbos too. Arbos itself gets up to 100 amounts of stake a day
-  to say the worth of, and which model each call is for. A dishonest agent could write in all of these.
+- Online, the agent can send anything it knows to any site that isn't blocked. The record shows where it went and how much it
+  sent, after the fact. A dishonest agent could send words through a site that looks harmless, and a site can pass them on to anyone, Arbos too.
+  Use the offline space for what must not leave.
+- Offline, a dishonest agent could still signal, slowly. It could vary when, how long and how many its model calls are, whose
+  token counts the relay sees and the owner pays for, or how large its snapshots are. Nothing here stops these. They could
+  carry a password or a short text. The gate makes at most 20,000 model calls a day and 16 at once, so over weeks they could
+  carry more.
+- That Arbos keeps none of the words of a search is its word, as Desearch's 12 months are Desearch's.
 - A yes to renting is a yes for the agent's program to spend the whole balance there. The card is drawn and counted by that
   program, whose source is not public. Keep no more at a provider than you would hand your agent.
-- A yes to a site is a yes to everything the agent may send there. On a site where anyone can have a page or a bucket, that is
-  a yes to all of them.
-- A yes to a mail server that sends, such as `smtp.gmail.com:587`, is a yes to writing to anyone, with anything the agent
-  knows. The question says so. A connected service reads what the agent does there, as it reads what the owner does.
+- A connected service reads what the agent does there, as it reads what the owner does. An agent with a mailbox that sends can
+  write to anyone.
 - The gate's image does not come out the same twice. The link from source to image is the builder's proof instead, so a
   forged quote (below) could fake that too.
 - Arbos still sees who pays, from which address, when, and how much. Pay from a fresh wallet and connect over Tor or a
