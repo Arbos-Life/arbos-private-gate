@@ -253,13 +253,14 @@ export function createDoor(options: DoorOptions) {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-arbos-door": status < 400 ? "ok" : "closed" });
     res.end(`${JSON.stringify(body)}\n`);
   };
-  /** In words for the agent, which can then do something about it. In a browser the owner may be the one who looks, so its page tells them first. */
-  const closed = (res: ServerResponse, host: string, why: string) => {
+  /** In words for the agent, which can then do something about it. In a browser the owner may be the one who looks, so its page tells them first,
+   * with a button that asks them in the app (`question`). Whatever presses it, only their answer there opens the site. */
+  const closed = (res: ServerResponse, host: string, why: string, question?: URLSearchParams) => {
     if (!res.req.headers.accept?.includes("text/html")) return say(res, 403, { error: "closed", site: host, message: why });
     const text = (words: string) => words.replace(/[&<>"]/g, (sign) => `&#${sign.charCodeAt(0)};`);
-    const owner = sealed ? text(why) : `Your private computer asks you before it opens a new address. To open this one, type it in the address bar again and choose Allow.</p><p><small>For the agent: ${text(why)}</small>`;
+    const owner = sealed ? text(why) : `Your private computer asks you before it opens a new address.</p>${question ? `<p><a href="http://door/ask?${text(question.toString())}">Ask me now</a></p>` : ""}<p><small>For the agent: ${text(why)}</small>`;
     res.writeHead(403, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-arbos-door": "closed" });
-    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${text(host)} is not open</title><style>body{font:16px/1.5 system-ui;max-width:32em;margin:15vh auto;padding:0 1.5em}small{color:#767676}</style><h1>${text(host)} is not open</h1><p>${owner}</p>\n`);
+    res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${text(host)} is not open</title><style>body{font:16px/1.5 system-ui;max-width:32em;margin:15vh auto;padding:0 1.5em}small{color:#767676}a{display:inline-block;padding:.5em 1.2em;border-radius:2em;background:#111;color:#fff;font-weight:600;text-decoration:none}</style><h1>${text(host)} is not open</h1><p>${owner}</p>\n`);
   };
   const askWords = (site: string) => `This box opens only links that it found by a search or on a page. To open this address, search for it: curl -G http://door/search --data-urlencode q="…". To send anything to ${site}, to sign in there or to use its API, ask the owner once: curl 'http://door/ask?site=${site}'.`;
 
@@ -275,7 +276,7 @@ export function createDoor(options: DoorOptions) {
     if (!mayRead || !counted(host)) {
       note("refused", `${method} ${link}`);
       req.resume();
-      return closed(res, host, `${mayRead ? "This box opened its share of addresses there today. " : ""}${askWords(siteName(host, port))}`);
+      return closed(res, host, `${mayRead ? "This box opened its share of addresses there today. " : ""}${askWords(siteName(host, port))}`, new URLSearchParams({ site: siteName(host, port), back: link }));
     }
     // Security: nothing of the agent's request goes on but its address, and git's own question.
     const accept = typeof req.headers.accept === "string" && ACCEPTS.test(req.headers.accept) ? req.headers.accept : "*/*";
@@ -436,7 +437,12 @@ export function createDoor(options: DoorOptions) {
         const { status, body } = await search(url.searchParams.get("q") ?? "");
         return say(res, status, body);
       }
-      if (req.method === "GET" && url.pathname === "/ask") { const { status, body } = await ask(url.searchParams.get("site") ?? ""); return say(res, status, body); }
+      if (req.method === "GET" && url.pathname === "/ask") {
+        const { status, body } = await ask(url.searchParams.get("site") ?? ""), back = url.searchParams.get("back") ?? "";
+        // From the button of a page that was closed: back to it, which opens after a yes.
+        if (/^https?:/.test(back) && URL.canParse(back)) { res.writeHead(303, { location: new URL(back).href, "cache-control": "no-store" }); return void res.end(); }
+        return say(res, status, body);
+      }
       return say(res, 404, { error: "not_found" });
     }
     if (options.gate && url.host === GATE) { req.url = url.pathname + url.search; return void options.gate().emit("request", req, res); }
