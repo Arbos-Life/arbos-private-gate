@@ -14,6 +14,7 @@ for themselves. There is no email, no login and no password.
 | TEE host (dstack, on Phala Cloud) | Intel TDX | IP address, times, sizes |
 | Model (Chutes) | Intel TDX and confidential GPUs | the prompt, inside its own TEE |
 | Storage (Hippius) | subnet 75 | encrypted snapshot files, their sizes and times |
+| The app on a Mac | a jail that macOS enforces, and a public program beside it (see "The jail on a Mac") | the jailed part: what the box shows, and it reaches nothing but the public program |
 | Encrypted chats | the desktop app, on the owner's computer | what the people in them write; the agent's page is given only the chats' names and which have something new, and Arbos only who and when |
 
 The agent container runs the same server as an ordinary hosted box. Its `ARBOS_RELAY_URL` is the gate, not Arbos. The
@@ -239,7 +240,7 @@ The connector then speaks only to that TLS key.
 ### "Verified private"
 
 This entry in the desktop app's menu and account settings does all of that again, and then checks the models. `verify` does the same in
-a terminal. The answer is a page of the app's own, shown beside the sidebar of the box's page
+a terminal. The answer is a page of the app's own (`electron/arbos-jail/proof.mjs`), shown beside the sidebar of the box's page
 until the owner goes back. The agent's page can open it but not draw it. The title of the window says "Verified private" only for the
 app's own. Below the lines here it has what the gate says left the
 box, the fingerprints and the raw proof.
@@ -248,7 +249,7 @@ box, the fingerprints and the raw proof.
 |---|---|
 | Machine | steps 1 and 2 |
 | Program | steps 3 and 4 |
-| Gate | the same steps: that program gives the agent no way out but the gate. |
+| Gate | the same steps: that program gives the agent no way out but the gate. On a Mac the jail does this for the app |
 | Model | for each of the last 8 models used, step 3 of "Private inference" for the machine that last answered |
 
 The gate keeps the evidence it accepted for those machines, and `GET /.private/models` gives it to the owner's session. The connector
@@ -378,16 +379,60 @@ file. Without credit the app then shows the price and the address to send TAO to
 sees a search. "Work offline", under "More", turns on the offline space. Each keeps its own files. When this computer saw the
 offline space saved last, "Work offline" says that those files are there. The box then opens in the same window as any Arbos agent.
 
-The app holds the connector in its own process. The key is kept encrypted by the
+The app holds the connector in its own process (`electron/arbos-private.mjs`), which on a Mac is the door's. The key is kept encrypted by the
 system's credential store, and an app that has none does not keep it. A new key is used only once its copy is saved.
 Quitting the app leaves the box on, but a quit waits for a box that is being turned off. "Turn off your private computer" in the account settings saves the agent and ends the
 cost. Signing out does the same and removes the key from the computer. The switch "Work offline" there
 saves this one, turns it off and turns the other on. The page of the box can only ask for this. The
 app asks the person first.
 
+### The jail on a Mac
+
+On a Mac the owner need not trust the app's closed code with the key or the network. A private account is the
+same app, started in two parts:
+
+| Part | Code | What it does |
+|---|---|---|
+| The launcher, `electron/arbos-jail/start.mjs` | public | runs first on every start; starts the door, then turns itself into the jailed app |
+| The door, `electron/arbos-jail/door.mjs` | public | keeps the key, checks the box, asks the owner, saves files, updates the app, and encrypts the chats with people |
+| The rules, `electron/arbos-jail/jail.sb` | public | what macOS lets the jailed app do |
+| Everything else of Arbos | closed | the window, in the jail |
+
+The jailed app reaches one port of this Mac, which is the door's, and writes to two folders of its own. It cannot start another
+program, open a link, look up a name, use the keychain, or read hidden folders, `~/Library` or what the door keeps. It can read the
+owner's other files, so that one can be dropped into a chat. It draws the chats with people, so it is given their messages, but not their keys. What it reads or is given can go to the checked
+box, or into another chat, and nowhere else from this Mac without the owner. Closed code that turned bad could send a message's
+text there, and a box that is online can send what it is given on to the web. The offline space can't.
+Before any closed code runs, the launcher tries a connection that the jail must refuse, and ends the app if it isn't refused.
+What the jailed app left on disk is removed before Arbos next runs outside of the jail.
+
+**Check a download.** `check-app.mjs` tells anyone whether an Arbos.app is what was published. It needs a Mac, Node 24, the public
+files and Electron's own zip, whose name and fingerprint are in `app-release.json`. It runs nothing of the app.
+
+```bash
+node deploy/arbos-private/check-app.mjs /Applications/Arbos.app electron-v<version>-darwin-arm64.zip <your build of arbos-private-chats>
+```
+
+- It compares every file that the launcher and the door load, and that the launcher is what starts.
+- It compares Electron with the official one, signatures aside, and fails on any file or program that it doesn't know.
+- It checks Arbos' signature, the rights that the app asks for, and that Electron runs no code but the app's archive.
+- It compares `arbos-private-chats` with a build of your own (`private-chats/core/build.sh aarch64-apple-darwin`). It needs rustup
+  and the release's Xcode, which `build.sh` names, and then gives the same bytes. Without a build of your own it says that not all was checked.
+
+The closed code in the app is not checked, because the jail is what holds it. An ordinary account runs that code outside of the
+jail, so a Mac where one was used is only as safe as that code. Each update needs a new check. The release workflow
+runs the same check on both downloads for each kind of Mac, and stops if one fails.
+
+What the jail does not cover:
+
+- macOS and its sandbox are Apple's. `sandbox-exec` is marked deprecated, so each new macOS needs the attack test again.
+- The door carries requests, so when and how much the app asks can be seen from outside.
+- Another program of the same user, or somebody who controls the Mac, is outside of all this.
+- On Windows and Linux the app runs as one part, as before.
+
 **Encrypted chats with people** are listed in the sidebar and open beside it, in a view of the app's own that no page of the box can
 read or draw on. They also open from the menu, the account settings, and the screen shown while the computer is off. They need no
-box and no credit. The app keeps them. The box's page learns the chats' names, their order and
+box and no credit. The door keeps them (`electron/arbos-private-chats.mjs`). The box's page learns the chats' names, their order and
 which have something new, under ids that change at each start, and no word, address or code. The first time, the app says what Arbos sees and asks once; until then nothing is
 registered. The wallet then signs the app in at Arbos as a device of its own, and a key made from the wallet's seed
 (`chatKey`) locks the account's chat identity, so that another computer with the same wallet reads the same chats with nothing
